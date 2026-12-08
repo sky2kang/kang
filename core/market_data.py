@@ -1,6 +1,8 @@
 """
 시세 및 계좌 데이터 조회 모듈
 """
+import time
+
 import pandas as pd
 from utils.logger import get_logger
 
@@ -146,20 +148,26 @@ class MarketDataAPI:
             import datetime
             end_date = datetime.datetime.now().strftime("%Y%m%d")
 
-        self.api.set_input_value("종목코드", code)
-        self.api.set_input_value("기준일자", end_date)
-        self.api.set_input_value("수정주가구분", str(adj_price))
-
         rows = []
         prev_next = 0
         ohlcv_fields = ["일자", "시가", "고가", "저가", "현재가", "거래량"]
 
-        # 최대 20페이지 안전장치 + TR 요청 실패 시 즉시 중단 (무한루프/과부하 방지)
+        # 최대 20페이지 안전장치 + TR 요청 실패 시 중단 (무한루프/과부하 방지)
         for _page in range(20):
-            ret = self.api.comm_rq_data(
-                "주식일봉차트조회", "opt10081", int(prev_next), "1001",
-                multi_fields=ohlcv_fields,
-            )
+            ret = -1
+            for attempt in range(3):
+                # 키움은 CommRqData 를 보낼 때마다 입력값을 비운다.
+                # 연속 조회(다음 페이지)도 같은 입력값을 다시 넣어야 한다 (안 넣으면 -300 입력값 오류).
+                self.api.set_input_value("종목코드", code)
+                self.api.set_input_value("기준일자", end_date)
+                self.api.set_input_value("수정주가구분", str(adj_price))
+                ret = self.api.comm_rq_data(
+                    "주식일봉차트조회", "opt10081", int(prev_next), "1001",
+                    multi_fields=ohlcv_fields,
+                )
+                if ret not in (-200, -308, -1):     # 과부하·타임아웃만 잠시 쉬고 다시 요청
+                    break
+                time.sleep(1.0 + attempt)
             if ret != 0:
                 logger.warning(f"[{code}] 일봉 TR 요청 실패(ret={ret}) - 과부하/타임아웃 가능. "
                                f"잠시 후 재시도하세요.")

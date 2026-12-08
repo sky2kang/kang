@@ -22,6 +22,16 @@ def _decode(s):
         return s
 
 
+# CommRqData 반환 코드 (키움 OpenAPI+ 개발가이드)
+TR_ERRORS = {
+    -200: "시세 조회 과부하",
+    -201: "조회 전문 작성 초기화 실패",
+    -202: "조회 전문 작성 입력값 오류",
+    -300: "입력값 오류 — SetInputValue 를 요청마다 다시 넣었는지 확인",
+    -308: "주문 전송 과부하",
+}
+
+
 class KiwoomAPI(QAxWidget):
     # 키움 OpenAPI는 초당 약 5회로 TR 요청을 제한한다. 요청 사이에 최소 간격을
     # 둬 -308(요청제한/과부하) 에러와 그로 인한 빈 응답을 방지한다.
@@ -265,7 +275,7 @@ class KiwoomAPI(QAxWidget):
         self._last_tr_time = time.time()
         if ret != 0:
             logger.error(f"TR 요청 실패: {rq_name}({tr_code}), ret={ret} "
-                         f"(-308=요청제한/과부하, 0이 아니면 미수신)")
+                         f"({TR_ERRORS.get(ret, '알 수 없는 오류')})")
             return ret
 
         # 동기 응답(CommRqData 안에서 콜백이 이미 실행된 경우)이 아니면 대기.
