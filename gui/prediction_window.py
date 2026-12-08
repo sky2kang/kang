@@ -38,6 +38,13 @@ SETTINGS_PATH = ROOT / "config" / "prediction_gui.json"
 # config/settings.py 기본 관심종목과 같다
 DEFAULT_CODES = ["005930", "000660", "035420", "051910",
                  "006400", "035720", "207940", "005490"]
+BUILTIN_NAMES = {
+    "005930": "삼성전자", "000660": "SK하이닉스", "035420": "NAVER", "051910": "LG화학",
+    "006400": "삼성SDI", "035720": "카카오", "207940": "삼성바이오로직스",
+    "005490": "POSCO홀딩스", "069500": "KODEX 200",
+}
+NAMES_FILE = "names.csv"   # export_ohlcv.py 가 저장 폴더에 남기는 code,name 목록
+CODE_RE = re.compile(r"\d[0-9A-Z]{5}")   # 005930, 0000J0 같은 6자리 종목코드
 MODELS = [("naive", "Naive (항상 보유)"), ("momentum", "모멘텀"),
           ("logit", "로지스틱"), ("lgbm", "LightGBM"), ("gru", "GRU")]
 MODEL_DEPS = {"lgbm": "lightgbm", "gru": "torch"}
@@ -75,6 +82,8 @@ QProgressBar {{ background:{C_PANEL2}; border:1px solid {C_BORDER}; border-radiu
                text-align:center; height:16px; }}
 QProgressBar::chunk {{ background:{C_ACCENT}; }}
 QCheckBox {{ spacing:6px; }}
+QPushButton#browse {{ padding:3px 8px; }}
+QSplitter::handle {{ background:{C_BG}; }}
 """
 
 
@@ -128,6 +137,57 @@ def find_python(bits, need=()):
 
 
 # ---------------------------------------------------------------------------
+# 종목명
+# ---------------------------------------------------------------------------
+def _abs(d):
+    return Path(d) if os.path.isabs(d) else ROOT / d
+
+
+def load_names(*dirs):
+    """종목코드 → 종목명. 내장 목록 < config.json 관심종목 < 각 폴더의 names.csv 순으로 덮어쓴다."""
+    names = dict(BUILTIN_NAMES)
+    try:
+        cfg = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        for it in cfg.get("watch_list", []):
+            if it.get("code") and it.get("name"):
+                names[str(it["code"])] = it["name"]
+    except Exception:  # noqa: BLE001 — 설정 파일이 없거나 깨져도 이름만 못 쓸 뿐
+        pass
+    for d in dirs:
+        if not d:
+            continue
+        f = _abs(d) / NAMES_FILE
+        if f.is_file():
+            try:
+                df = pd.read_csv(f, dtype=str, encoding="utf-8-sig").dropna()
+                names.update(zip(df["code"], df["name"]))
+            except Exception:  # noqa: BLE001
+                pass
+    return names
+
+
+def parse_codes(text):
+    """'005930 삼성전자' 같은 줄에서도 종목코드만 뽑는다 (순서 유지, 중복 제거)."""
+    out = []
+    for tok in re.split(r"[\s,;]+", text):
+        if CODE_RE.fullmatch(tok) and tok not in out:
+            out.append(tok)
+    return out
+
+
+def auc_score(y, s):
+    """순위 기반 AUC (sklearn 없이). 한쪽 클래스만 있으면 NaN."""
+    m = y.notna() & s.notna()
+    y, s = y[m].astype(int), s[m]
+    n1 = int(y.sum())
+    n0 = len(y) - n1
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    r = s.rank()
+    return (r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0)
+
+
+# ---------------------------------------------------------------------------
 # 공용 위젯
 # ---------------------------------------------------------------------------
 def mono_font(size=9):
@@ -151,6 +211,26 @@ def _num_item(text, align=Qt.AlignRight | Qt.AlignVCenter, color=None, bold=Fals
     return it
 
 
+class _SortItem(QTableWidgetItem):
+    """표시는 서식 문자열, 정렬은 숫자 값으로"""
+
+    def __lt__(self, other):
+        a, b = self.data(Qt.UserRole), other.data(Qt.UserRole)
+        if a is None or b is None:
+            return super().__lt__(other)
+        return a < b
+
+
+def _sort_item(text, value, color=None):
+    it = _SortItem(text)
+    it.setData(Qt.UserRole, float(value))
+    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+    if color:
+        it.setForeground(QColor(color))
+    return it
+
+
 def _make_table(headers):
     t = QTableWidget(0, len(headers))
     t.setHorizontalHeaderLabels(headers)
@@ -159,6 +239,23 @@ def _make_table(headers):
     t.setEditTriggers(QTableWidget.NoEditTriggers)
     t.setSelectionBehavior(QTableWidget.SelectRows)
     return t
+
+
+def _split_panels(root, left, right, left_width):
+    """왼쪽 설정·오른쪽 결과 패널을 마우스로 폭을 바꿀 수 있는 splitter 로 묶는다."""
+    lw, rw = QWidget(), QWidget()
+    lw.setLayout(left)
+    rw.setLayout(right)
+    lw.setMinimumWidth(left.sizeHint().width())
+    sp = QSplitter(Qt.Horizontal)
+    sp.addWidget(lw)
+    sp.addWidget(rw)
+    sp.setStretchFactor(0, 0)
+    sp.setStretchFactor(1, 1)
+    sp.setChildrenCollapsible(False)
+    sp.setSizes([max(left_width, lw.minimumWidth()), 2000])
+    root.setContentsMargins(6, 6, 6, 6)
+    root.addWidget(sp)
 
 
 class PathEdit(QWidget):
@@ -170,9 +267,12 @@ class PathEdit(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.edit = QLineEdit(text)
+        self.edit.textChanged.connect(lambda t: self.edit.setToolTip(t))
         btn = QPushButton("찾기")
+        btn.setObjectName("browse")
         btn.setToolTip("찾아보기")
-        btn.setFixedWidth(46)
+        # 글자 폭 + 좌우 여백. 고정 폭을 쓰면 배율·글꼴에 따라 글자가 잘린다
+        btn.setMinimumWidth(btn.fontMetrics().width("찾기") + 24)
         btn.clicked.connect(self._browse)
         lay.addWidget(self.edit)
         lay.addWidget(btn)
@@ -196,6 +296,7 @@ class PathEdit(QWidget):
 
     def setText(self, t):
         self.edit.setText(t)
+        self.edit.setCursorPosition(0)
 
 
 class ProcessRunner(QWidget):
@@ -296,13 +397,35 @@ class DataTab(QWidget):
         left = QVBoxLayout()
         box = QGroupBox("내려받을 종목")
         form = QFormLayout(box)
-        self.codes = QPlainTextEdit("\n".join(DEFAULT_CODES))
-        self.codes.setPlaceholderText("종목코드를 한 줄에 하나씩 (쉼표·공백 구분도 가능)")
-        self.codes.setMaximumHeight(170)
-        form.addRow("종목코드", self.codes)
+        self.codes = QPlainTextEdit("\n".join(f"{c}  {BUILTIN_NAMES[c]}" for c in DEFAULT_CODES))
+        self.codes.setPlaceholderText("한 줄에 하나씩: 005930  삼성전자\n(종목명은 생략 가능, 쉼표·공백 구분도 가능)")
+        self.codes.setFont(mono_font())
+        self.codes.setMinimumHeight(150)
+        self.codes.setMaximumHeight(200)
+        self.codes.textChanged.connect(self._update_code_count)
+        cw = QWidget()
+        cl = QVBoxLayout(cw)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(self.codes)
+        crow = QHBoxLayout()
+        self.code_count = QLabel("")
+        self.code_count.setStyleSheet(f"color:{C_DIM};")
+        crow.addWidget(self.code_count, 1)
+        b_names = QPushButton("종목명 붙이기")
+        b_names.setToolTip("아는 종목명을 코드 옆에 채운다 (내장 목록·config.json·받아 둔 names.csv)")
+        b_names.clicked.connect(self.fill_names)
+        crow.addWidget(b_names)
+        cl.addLayout(crow)
+        form.addRow("종목", cw)
         self.market = QLineEdit("069500")
         self.market.setToolTip("시장 기준 feature 용. 비우면 받지 않는다 (069500 = KODEX 200)")
-        form.addRow("시장 기준", self.market)
+        self.market_name = QLabel("")
+        self.market_name.setStyleSheet(f"color:{C_DIM};")
+        self.market.textChanged.connect(self._update_market_name)
+        mrow = QHBoxLayout()
+        mrow.addWidget(self.market, 1)
+        mrow.addWidget(self.market_name, 1)
+        form.addRow("시장 기준", mrow)
         self.start = QDateEdit(QDate(2015, 1, 1))
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("yyyy-MM-dd")
@@ -342,7 +465,7 @@ class DataTab(QWidget):
         right = QVBoxLayout()
         files_box = QGroupBox("받아 둔 데이터")
         fl = QVBoxLayout(files_box)
-        self.files = _make_table(["구분", "종목코드", "일수", "시작", "끝"])
+        self.files = _make_table(["구분", "종목코드", "종목명", "일수", "시작", "끝"])
         fl.addWidget(self.files)
         rb = QHBoxLayout()
         b = QPushButton("새로고침")
@@ -357,16 +480,26 @@ class DataTab(QWidget):
         ll.addWidget(self.runner)
         right.addWidget(log_box, 1)
 
-        lw = QWidget()
-        lw.setLayout(left)
-        lw.setMaximumWidth(430)
-        rw = QWidget()
-        rw.setLayout(right)
-        root.addWidget(lw)
-        root.addWidget(rw, 1)
+        _split_panels(root, left, right, 440)
+        self._update_code_count()
+        self._update_market_name()
+
+    def names(self):
+        return load_names(self.out_dir.text(), self.market_dir.text())
 
     def code_list(self):
-        return [c for c in re.split(r"[\s,;]+", self.codes.toPlainText()) if c]
+        return parse_codes(self.codes.toPlainText())
+
+    def _update_code_count(self):
+        self.code_count.setText(f"{len(self.code_list())}개 종목")
+
+    def _update_market_name(self):
+        self.market_name.setText(self.names().get(self.market.text().strip(), ""))
+
+    def fill_names(self):
+        names = self.names()
+        lines = [f"{c}  {names[c]}" if c in names else c for c in self.code_list()]
+        self.codes.setPlainText("\n".join(lines))
 
     def check_python(self):
         info = probe_python(self.py32.text())
@@ -430,8 +563,11 @@ class DataTab(QWidget):
 
     def refresh_files(self):
         rows = []
+        names = self.names()
         for kind, d in (("종목", self.out_dir.text()), ("시장", self.market_dir.text())):
-            for f in sorted(glob.glob(str(ROOT / d / "*.csv"))):
+            for f in sorted(glob.glob(str(_abs(d) / "*.csv"))):
+                if Path(f).name == NAMES_FILE:
+                    continue
                 try:
                     df = pd.read_csv(f, usecols=["date"], dtype=str)
                     rows.append((kind, Path(f).stem, len(df), df["date"].min(), df["date"].max()))
@@ -441,9 +577,11 @@ class DataTab(QWidget):
         for i, (k, c, n, s, e) in enumerate(rows):
             self.files.setItem(i, 0, _num_item(k, Qt.AlignCenter))
             self.files.setItem(i, 1, _num_item(c, Qt.AlignCenter))
-            self.files.setItem(i, 2, _num_item(f"{n:,}"))
-            self.files.setItem(i, 3, _num_item(str(s), Qt.AlignCenter))
-            self.files.setItem(i, 4, _num_item(str(e), Qt.AlignCenter))
+            self.files.setItem(i, 2, _num_item(names.get(c, "-"), Qt.AlignLeft | Qt.AlignVCenter))
+            self.files.setItem(i, 3, _num_item(f"{n:,}"))
+            self.files.setItem(i, 4, _num_item(str(s), Qt.AlignCenter))
+            self.files.setItem(i, 5, _num_item(str(e), Qt.AlignCenter))
+        self._update_market_name()
 
 
 # ---------------------------------------------------------------------------
@@ -464,8 +602,10 @@ class AnalysisTab(QWidget):
         self.market_csv = PathEdit("data/market/069500.csv", mode="file", filt="CSV (*.csv)")
         df_.addRow("시장 기준 CSV", self.market_csv)
         self.events_csv = PathEdit("", mode="file", filt="CSV (*.csv)")
-        self.events_csv.edit.setPlaceholderText("선택: 뉴스·공시 점수 (code,published_at,…)")
-        df_.addRow("뉴스·공시 CSV", self.events_csv)
+        self.events_csv.edit.setPlaceholderText("없으면 비워 두기")
+        self.events_csv.setToolTip("선택 사항. 뉴스·공시 점수 CSV (열: code, published_at, 점수…)\n"
+                                   "15:30 이후 발표분은 다음 거래일 feature 로 넣는다")
+        df_.addRow("뉴스·공시 (선택)", self.events_csv)
         left.addWidget(dbox)
 
         vbox = QGroupBox("검증 기간 (walk-forward)")
@@ -513,13 +653,16 @@ class AnalysisTab(QWidget):
             cb = QCheckBox(label)
             cb.setChecked(True)
             self.model_checks[key] = cb
-            ml.addWidget(cb, i // 3, i % 3)
+            ml.addWidget(cb, i // 2, i % 2)
         self.seeds = QSpinBox()
         self.seeds.setRange(1, 5)
         self.seeds.setValue(3)
         self.seeds.setToolTip("LightGBM·GRU 를 seed 별로 학습해 평균하고 편차를 보고한다")
-        ml.addWidget(QLabel("seed 수"), 2, 0)
-        ml.addWidget(self.seeds, 2, 1)
+        srow = QHBoxLayout()
+        srow.addWidget(QLabel("seed 수"))
+        srow.addWidget(self.seeds)
+        srow.addStretch()
+        ml.addLayout(srow, 3, 0, 1, 2)
         left.addWidget(mbox)
 
         cbox = QGroupBox("거래비용·포지션")
@@ -575,13 +718,7 @@ class AnalysisTab(QWidget):
         ll.addWidget(self.runner)
         right.addWidget(log_box, 1)
 
-        lw = QWidget()
-        lw.setLayout(left)
-        lw.setMaximumWidth(470)
-        rw = QWidget()
-        rw.setLayout(right)
-        root.addWidget(lw)
-        root.addWidget(rw, 1)
+        _split_panels(root, left, right, 460)
         self._update_split_hint()
 
     @staticmethod
@@ -668,7 +805,7 @@ class AnalysisTab(QWidget):
             self.n_folds = 3
         else:
             d = self.data_dir.text()
-            if not glob.glob(str(ROOT / d / "*.csv")):
+            if not [f for f in glob.glob(str(_abs(d) / "*.csv")) if Path(f).name != NAMES_FILE]:
                 QMessageBox.warning(self, "확인", f"{d} 에 CSV 가 없습니다. [데이터] 탭에서 먼저 받으세요.")
                 return
             years = [str(y) for y in range(a, b + 1)]
@@ -787,6 +924,19 @@ class ResultsTab(QWidget):
         self.canvas = None
         self.sub.addTab(self.chart_w, "누적수익")
 
+        # 종목별
+        w3 = QWidget()
+        v3 = QVBoxLayout(w3)
+        lab = QLabel("test 구간 종목별 결과. 보유 수익 = 기간 내내 들고 있었을 때 수익(비용 제외), "
+                     "AUC = 그 종목에서 다음날 상승 여부를 맞힌 정도 (0.5 = 동전 던지기)")
+        lab.setWordWrap(True)
+        lab.setStyleSheet(f"color:{C_DIM};")
+        v3.addWidget(lab)
+        self.stock_table = _make_table(["종목코드", "종목명"])
+        self.stock_table.setSortingEnabled(True)
+        v3.addWidget(self.stock_table, 1)
+        self.sub.addTab(w3, "종목별")
+
         # 비용 민감도
         w2 = QWidget()
         v2 = QVBoxLayout(w2)
@@ -864,6 +1014,8 @@ class ResultsTab(QWidget):
                 self.cost_table.setItem(i, 2, _num_item(f"{r['sharpe']:.3f}"))
                 self.cost_table.setItem(i, 3, _num_item(f"{r['mdd']:.2%}"))
 
+        self._load_stocks()
+
         rp = self._path("report.txt")
         self.report.setPlainText(rp.read_text(encoding="utf-8") if rp.is_file() else "")
         bench = re.search(r"동일가중 보유.*", self.report.toPlainText())
@@ -879,6 +1031,47 @@ class ResultsTab(QWidget):
         self.summary.setText("\n".join(msg))
         self.summary.setStyleSheet(f"color:{C_TEXT}; padding:4px;")
         self._draw_chart(bt.index.tolist(), best)
+
+    def _load_stocks(self):
+        pp = self._path("predictions.csv")
+        t = self.stock_table
+        t.setSortingEnabled(False)
+        t.setRowCount(0)
+        if not pp.is_file():
+            return
+        pr = pd.read_csv(pp, dtype={"code": str})
+        models = [c[len("score_"):] for c in pr.columns
+                  if c.startswith("score_") and c not in ("score_naive", "score_ridge_ret")]
+        heads = ["종목코드", "종목명", "test 일수", "기간", "보유 수익", "상승일 비율"] + \
+                [f"AUC {m}" for m in models]
+        t.setColumnCount(len(heads))
+        t.setHorizontalHeaderLabels(heads)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        t.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        names = load_names(self.win.analysis_tab.data_dir.text(),
+                           self.win.data_tab.out_dir.text(), self.win.data_tab.market_dir.text())
+        groups = list(pr.groupby("code", sort=True))
+        t.setRowCount(len(groups))
+        for i, (code, g) in enumerate(groups):
+            g = g.drop_duplicates("date").sort_values("date")
+            ret = (1 + g["fwd_ret_1"].fillna(0)).prod() - 1
+            items = [
+                _num_item(code, Qt.AlignCenter),
+                _num_item(names.get(code, "-" if CODE_RE.fullmatch(code) else "합성 데이터"),
+                          Qt.AlignLeft | Qt.AlignVCenter),
+                _sort_item(f"{len(g):,}", len(g)),
+                _num_item(f"{g['date'].iloc[0]} ~ {g['date'].iloc[-1]}", Qt.AlignCenter),
+                _sort_item(f"{ret:+.1%}", ret, color=C_RED if ret > 0 else C_ACCENT),
+                _sort_item(f"{g['fwd_dir'].mean():.1%}", g["fwd_dir"].mean()),
+            ]
+            for m in models:
+                a = auc_score(g["fwd_dir"], g[f"score_{m}"])
+                items.append(_sort_item("-" if pd.isna(a) else f"{a:.3f}", -1 if pd.isna(a) else a,
+                                        color=(C_GREEN if a > 0.5 else C_DIM) if not pd.isna(a) else None))
+            for j, it in enumerate(items):
+                t.setItem(i, j, it)
+        t.setSortingEnabled(True)
+        t.sortByColumn(0, Qt.AscendingOrder)
 
     def _draw_chart(self, models, best):
         try:
@@ -1034,6 +1227,10 @@ class PredictionWindow(QMainWindow):
 
 
 def main():
+    if not QApplication.instance():
+        # 화면 배율(125%·150%)에서도 글자와 위젯 크기를 함께 키운다
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication.instance() or QApplication(sys.argv)
     win = PredictionWindow()
     win.show()
