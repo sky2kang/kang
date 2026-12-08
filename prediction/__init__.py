@@ -16,6 +16,8 @@
   metrics.py   예측 지표(AUC, rank IC, calibration, coverage)와 전략 지표
   backtest.py  체결 제약(상·하한가, 거래정지, 유니버스)·유동성 비용을 반영한 백테스트
   pipeline.py  nested walk-forward, 기준선 비교, 연도·국면·집중도, DSR·PBO, 실거래 승격 기준
+  freeze.py    마지막 fold 에서 고른 모델·임계값을 JSON 으로 고정 (paper trading 용)
+  paper.py     고정 모델 신호 → 모의투자 주문·체결 기록 → 슬리피지·손익을 백테스트 가정과 비교
 
 키움 OpenAPI 는 32비트 Python 에서만 동작하므로, 데이터는 export_ohlcv.py(32비트)로
 CSV 로 내려받고 이 패키지는 64비트 Python 에서 실행한다.

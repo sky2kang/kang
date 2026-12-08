@@ -20,6 +20,7 @@ from . import models as M
 from .backtest import (COST_SCENARIOS, BacktestConfig, CostModel, cost_sensitivity,
                        run_backtest, select_threshold)
 from .data import align_events, in_intervals, survivorship_warning
+from .freeze import FrozenModel
 from .features import add_cross_section_features, add_market_features, build_features
 from .metrics import (calibration_table, classification_metrics, concentration, deflated_sharpe,
                       market_regimes, monthly_table, pbo_cscv, period_returns, rank_ic,
@@ -28,6 +29,7 @@ from .splits import walk_forward
 from .targets import HORIZON, build_execution, build_targets
 
 EXEC_COLS = ["can_buy", "can_sell", "adv", "investable"]
+FROZEN_FILE = "frozen_model.json"   # paper_trade.py 가 읽는 고정 모델
 
 
 @dataclass
@@ -73,7 +75,7 @@ def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="op
 def _fit_predict(cls, ds, fold, seeds):
     """확률적 모델은 seed 별로 학습해 평균(seed 앙상블)하고, seed 별 test AUC 도 남긴다."""
     seeds = seeds if cls.stochastic else (None,)
-    vals, tests, seed_aucs, last = [], [], [], None
+    vals, tests, seed_aucs, fitted = [], [], [], []
     for s in seeds:
         m = cls(seed=s) if s is not None else cls()
         m.fit(ds, fold.train_idx, fold.val_idx)
@@ -83,8 +85,8 @@ def _fit_predict(cls, ds, fold, seeds):
         ok = ~np.isnan(y)
         if cls.kind == "prob":
             seed_aucs.append(classification_metrics(y[ok], tests[-1][ok])["auc"])
-        last = m
-    return np.mean(vals, axis=0), np.mean(tests, axis=0), seed_aucs, last
+        fitted.append(m)
+    return np.mean(vals, axis=0), np.mean(tests, axis=0), seed_aucs, fitted
 
 
 def _signal_frame(meta, idx, score, ds, vol_hat):
@@ -132,7 +134,9 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
     fold_rows, vol_rows, ret_rows, seed_rows = [], [], [], []
     oos, signals = [], {}
     importances = {}
+    fitted = {}          # 마지막 fold 의 학습 모델 — 고정 모델(paper trading)로 저장
     for fold in folds:
+        fitted = {}
         log(f"\n[{fold.name}] train {fold.train_years[0]}~{fold.train_years[1]} "
             f"({len(fold.train_idx):,}) | val {fold.val_year} ({len(fold.val_idx):,}) | "
             f"test {fold.test_year} ({len(fold.test_idx):,})")
@@ -146,6 +150,7 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         for cls in M.VOL_MODELS.values():
             m = cls().fit(ds, fold.train_idx, fold.val_idx)
             vol_val[cls.name], vol_test[cls.name] = m.predict(ds, fold.val_idx), m.predict(ds, te)
+            fitted[cls.name] = [m]
             frame[f"vol_{cls.name}"] = vol_test[cls.name]
             vol_rows.append({"fold": fold.name, "model": cls.name,
                              **vol_metrics(ds.y_vol[te], vol_test[cls.name], ds.y_ret[te])})
@@ -155,6 +160,7 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         for cls in M.RETURN_MODELS.values():
             m = cls().fit(ds, fold.train_idx, fold.val_idx)
             pv, pt = m.predict(ds, fold.val_idx), m.predict(ds, te)
+            fitted[cls.name] = [m]
             frame[f"score_{cls.name}"] = pt
             ok = ~np.isnan(ds.y_ret[te])
             ret_rows.append({"fold": fold.name, "model": cls.name,
@@ -165,7 +171,9 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         # 방향(상승확률)
         probs_val, probs_test = {}, {}
         for cls in dir_models:
-            pv, pt, seed_aucs, last = _fit_predict(cls, ds, fold, cfg.seeds)
+            pv, pt, seed_aucs, ms = _fit_predict(cls, ds, fold, cfg.seeds)
+            fitted[cls.name] = ms
+            last = ms[-1]
             probs_val[cls.name], probs_test[cls.name] = pv, pt
             if cls.stochastic and len(seed_aucs) > 1:
                 seed_rows.append({"fold": fold.name, "model": cls.name,
@@ -278,7 +286,33 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         monthly=monthly_table(sel_net), regimes=reg_tab, concentration=conc, dsr=dsr, pbo=pbo,
         warnings=warnings, execution=cfg.execution, universe_given=universe is not None)
     rep.promotion = promotion_checklist(rep)
+    try:
+        rep.frozen = _freeze(folds[-1], selection[-1], thresholds, fitted, learned, test_sigs,
+                             ds, cfg, label_cost)
+    except Exception as e:  # noqa: BLE001 — 고정 모델 저장 실패가 연구 결과를 막지 않게
+        rep.frozen = None
+        log(f"경고: 고정 모델을 만들지 못했습니다 ({e})")
     return rep
+
+
+def _freeze(fold, sel, thresholds, fitted, learned, test_sigs, ds, cfg, label_cost):
+    """마지막 fold 에서 val 로 고른 모델·임계값을 paper trading 용으로 묶는다."""
+    name = sel["selected"]
+    th = next(r["threshold"] for r in thresholds
+              if r["fold"] == fold.name and r["model"] == name)
+    members = {n: fitted[n] for n in learned} if name == "ensemble" else {name: fitted[name]}
+    # 백테스트 vol sizing 의 분모 = test 구간 신호의 종목 수
+    n_codes = int(test_sigs[name]["code"].nunique())
+    test_codes = np.unique(ds.code[fold.test_idx])
+    return FrozenModel(
+        name=name, members=members, vol_model=fitted["har_vol"][0], threshold=float(th),
+        backtest=cfg.backtest.with_(threshold=0.0), feature_names=list(ds.feature_names),
+        label_cost=float(label_cost), execution=cfg.execution, n_codes=n_codes,
+        codes=[str(c) for c in test_codes],
+        fold={"name": fold.name, "train_years": list(fold.train_years),
+              "val_year": fold.val_year, "test_year": fold.test_year},
+        val_sharpe=float(sel["val_sharpe"]),
+        created_at=pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
 # ---------------------------------------------------------------------------
@@ -376,6 +410,7 @@ class Report:
     execution: str = "open"
     universe_given: bool = False
     promotion: pd.DataFrame = None
+    frozen: FrozenModel = None
 
     def calibration(self, model):
         p = self.predictions.dropna(subset=["fwd_dir"])
@@ -397,6 +432,8 @@ class Report:
                 L.append(f"  [{r.result:^5s}] {r.criterion}: {r.value}   (기준: {r.rule})")
             n_fail = (self.promotion["result"] == "미통과").sum()
             L.append(f"  → 미통과 {n_fail}개. 미통과가 하나라도 있으면 paper trading 으로 넘어가지 않는다.")
+        if self.frozen is not None:
+            L.append(f"  paper trading 용 {self.frozen.summary()} → {FROZEN_FILE}")
 
         L.append("\n═══ 1. 상승확률 예측 (out-of-sample, fold 평균) ═══")
         cols = ["auc", "accuracy", "f1", "brier", "logloss", "ic_mean", "ic_t"]
@@ -493,6 +530,9 @@ class Report:
         for name, d in self.backtest_daily.items():
             d.to_csv(out / f"backtest_daily_{name}.csv")
         (out / "report.txt").write_text(self.text(), encoding="utf-8")
+        if self.frozen is not None:
+            self.frozen.source = str(out.resolve())
+            self.frozen.save(out / FROZEN_FILE)
         self._log_trial(out)
         return out
 
