@@ -42,6 +42,9 @@ class KiwoomAPI(QAxWidget):
         self.tr_data = {}          # TR 수신 데이터 임시 저장
         self.real_data_callbacks = {}  # 실시간 데이터 콜백 {화면번호: callback}
         self._last_tr_time = 0.0   # 마지막 TR 요청 시각 (속도 제한용)
+        self._tr_received = False
+        self._tr_single_fields = []    # 콜백 안에서 읽을 단건 필드
+        self._tr_multi_fields = []     # 콜백 안에서 읽을 반복 필드
 
         # 조건검색
         self.condition_list = []           # [(index, name), ...]
@@ -197,20 +200,64 @@ class KiwoomAPI(QAxWidget):
         return _decode(self.dynamicCall("GetLoginInfo(QString)", tag))
 
     # -------------------------------------------------------------------------
+    # 종목명 ↔ 종목코드 매핑
+    # -------------------------------------------------------------------------
+    def build_name_code_map(self, markets=("0", "10")):
+        """
+        종목명→코드, 코드→종목명 매핑을 구축해 캐시한다.
+        키움은 종목명으로 직접 코드를 찾는 API가 없으므로
+        전체 코드를 순회하며 이름을 매핑한다. (최초 1회만 실행)
+        반환: (name_to_code dict, code_to_name dict)
+        """
+        if getattr(self, "_name_to_code", None):
+            return self._name_to_code, self._code_to_name
+
+        name_to_code = {}
+        code_to_name = {}
+        for market in markets:
+            for code in self.get_code_list_by_market(market):
+                name = self.get_master_code_name(code)
+                if not name:
+                    continue
+                code_to_name[code] = name
+                # 동일 종목명이 여러 시장에 있을 수 있으나 첫 항목 우선
+                name_to_code.setdefault(name, code)
+        self._name_to_code = name_to_code
+        self._code_to_name = code_to_name
+        logger.info(f"종목 마스터 구축: {len(code_to_name)}개 종목")
+        return name_to_code, code_to_name
+
+    # -------------------------------------------------------------------------
     # TR 조회 (요청/응답)
     # -------------------------------------------------------------------------
     def set_input_value(self, key, value):
         self.dynamicCall("SetInputValue(QString, QString)", key, str(value))
 
-    def comm_rq_data(self, rq_name, tr_code, prev_next, screen_no):
-        """TR 요청 전송 후 응답 대기.
+    def comm_rq_data(self, rq_name, tr_code, prev_next, screen_no,
+                     single_fields=None, multi_fields=None):
+        """
+        TR 요청 전송 후 응답 대기.
+
+        키움 OCX는 TR 데이터를 OnReceiveTrData 콜백 동안에만 유효하게 유지하므로,
+        읽을 필드명을 미리 받아 핸들러 안에서 읽어 self.tr_data 에 저장한다.
+          single_fields: 단건 데이터 항목명 리스트 (예: ["현재가", "거래량"])
+          multi_fields:  반복 데이터 항목명 리스트 (멀티 레코드)
+        결과는 self.tr_data["single"](dict), self.tr_data["multi"](list[dict]) 에 저장.
+
         요청 간 최소 간격을 강제해 과부하(-308)를 막고, 응답이 오지 않으면
-        TR_TIMEOUT_MS 후 빈 응답으로 처리해 무한 대기를 막는다."""
+        TR_TIMEOUT_MS 후 빈 응답으로 처리해 무한 대기를 막는다.
+        """
         # 직전 요청과의 간격이 부족하면 대기
         elapsed = time.time() - self._last_tr_time
         if elapsed < self.TR_REQUEST_INTERVAL:
             time.sleep(self.TR_REQUEST_INTERVAL - elapsed)
 
+        self._tr_event = QEventLoop()
+        self._tr_received = False
+        self._tr_single_fields = single_fields or []
+        self._tr_multi_fields = multi_fields or []
+        self.tr_data = {"single": {}, "multi": [], "prev_next": "0",
+                        "rq_name": rq_name, "tr_code": tr_code, "timeout": False}
         ret = self.dynamicCall(
             "CommRqData(QString, QString, int, QString)",
             rq_name, tr_code, prev_next, screen_no
@@ -221,14 +268,15 @@ class KiwoomAPI(QAxWidget):
                          f"(-308=요청제한/과부하, 0이 아니면 미수신)")
             return ret
 
-        # 응답 타임아웃: 일정 시간 내 OnReceiveTrData가 없으면 루프 종료
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(self._on_tr_timeout)
-        timer.start(self.TR_TIMEOUT_MS)
-        self.tr_data["timeout"] = False
-        self._tr_event.exec_()
-        timer.stop()
+        # 동기 응답(CommRqData 안에서 콜백이 이미 실행된 경우)이 아니면 대기.
+        # 일정 시간 내 OnReceiveTrData 가 없으면 타임아웃으로 루프 종료
+        if not self._tr_received:
+            timer = QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_tr_timeout)
+            timer.start(self.TR_TIMEOUT_MS)
+            self._tr_event.exec_()
+            timer.stop()
 
         if self.tr_data.get("timeout"):
             logger.error(f"TR 응답 타임아웃: {rq_name}({tr_code})")
@@ -243,10 +291,42 @@ class KiwoomAPI(QAxWidget):
 
     def _on_receive_tr_data(self, screen_no, rq_name, tr_code, record_name,
                             prev_next, *args):
-        logger.debug(f"TR 수신: {rq_name} ({tr_code}), 다음페이지={prev_next}")
         self.tr_data["prev_next"] = prev_next
         self.tr_data["rq_name"] = rq_name
         self.tr_data["tr_code"] = tr_code
+        self.tr_data["record_name"] = record_name
+
+        # 콜백 내에서 데이터를 읽어 저장 (콜백 종료 후에는 버퍼가 비워짐).
+        # GetCommData 의 record_name 인자는 서버가 넘겨준 record_name 을 우선 사용하고,
+        # 비어 있으면 rq_name 으로 대체한다. (opw00001 등은 rq_name 과 동일)
+        rec = record_name or rq_name
+        for field in self._tr_single_fields:
+            val = self.dynamicCall(
+                "GetCommData(QString, QString, int, QString)",
+                tr_code, rec, 0, field
+            ).strip()
+            if not val and rec != rq_name:
+                val = self.dynamicCall(
+                    "GetCommData(QString, QString, int, QString)",
+                    tr_code, rq_name, 0, field
+                ).strip()
+            self.tr_data["single"][field] = _decode(val)
+
+        if self._tr_multi_fields:
+            cnt = self.dynamicCall("GetRepeatCnt(QString, QString)", tr_code, rec)
+            for i in range(cnt):
+                row = {}
+                for field in self._tr_multi_fields:
+                    row[field] = _decode(self.dynamicCall(
+                        "GetCommData(QString, QString, int, QString)",
+                        tr_code, rec, i, field
+                    ).strip())
+                self.tr_data["multi"].append(row)
+
+        logger.info(f"TR 수신: {rq_name} ({tr_code}), record_name={record_name!r}, "
+                    f"다음페이지={prev_next}, "
+                    f"단건={len(self.tr_data['single'])}개, 반복={len(self.tr_data['multi'])}건")
+        self._tr_received = True
         self._tr_event.quit()
 
     def get_comm_data(self, tr_code, record_name, index, item_name):

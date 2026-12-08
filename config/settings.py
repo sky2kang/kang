@@ -78,6 +78,8 @@ _cfg = load_config()
 
 # ---- 기존 코드 호환 상수 (이름 유지) ----
 ACCOUNT_NUMBER = _cfg["account"]
+# 계좌 비밀번호는 config.json 에 저장하지 않고 .env 에서만 읽는다 (모의 기본 0000)
+ACCOUNT_PASSWORD = os.getenv("KIWOOM_ACCOUNT_PW", "0000")
 IS_SIMUL = _cfg["is_simul"]
 MAX_BUY_AMOUNT = _cfg["max_buy_amount"]
 MAX_STOCK_COUNT = _cfg["max_stock_count"]

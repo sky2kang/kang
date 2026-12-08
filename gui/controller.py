@@ -65,6 +65,20 @@ class TradingController:
         self._schedule_thread = None
         self._account = ACCOUNT_NUMBER
         self._is_simul = IS_SIMUL
+        self._pre_injected = False   # 이미 로그인된 kiwoom 주입 여부
+
+    # ------------------------------------------------------------------
+    def inject_kiwoom(self, kiwoom, market_data, account: str, is_simul: bool):
+        """
+        이미 로그인된 KiwoomAPI 인스턴스를 주입한다.
+        이후 start() 호출 시 재로그인 없이 해당 세션을 재사용한다.
+        """
+        self._kiwoom = kiwoom
+        self._market_data = market_data
+        self._account = account
+        self._is_simul = is_simul
+        self._pre_injected = True
+        logger.info("KiwoomAPI 주입 완료: account=%s, simul=%s", account, is_simul)
 
     # ------------------------------------------------------------------
     def start(self, settings: dict):
@@ -73,14 +87,18 @@ class TradingController:
                        strategy, condition_name (조건검색식일 때)
         """
         try:
-            self._kiwoom = KiwoomAPI()
-            self._kiwoom.login()
-
-            accounts = self._kiwoom.get_account_list()
-            if accounts:
-                self._account = accounts[0]
-
-            self._market_data = MarketDataAPI(self._kiwoom)
+            # 이미 로그인된 kiwoom 이 inject 된 경우 재로그인 생략
+            if not self._pre_injected:
+                self._kiwoom = KiwoomAPI()
+                self._kiwoom.login()
+                accounts = self._kiwoom.get_account_list()
+                if accounts:
+                    self._account = accounts[0]
+                self._market_data = MarketDataAPI(self._kiwoom)
+            else:
+                # inject 후 다른 계좌 선택 시 반영
+                if settings.get("account"):
+                    self._account = settings["account"]
             self._safety_guard = SafetyGuard()
             self._notifier = Notifier()
 
@@ -154,8 +172,9 @@ class TradingController:
 
         if self._market_data and self._account:
             try:
+                logger.info("잔고조회 대상 계좌=%s, simul=%s", self._account, self._is_simul)
                 bal = self._market_data.get_account_balance(
-                    self._account, self._is_simul
+                    self._account, is_simul=self._is_simul
                 )
                 summary = bal.get("summary", {})
                 account_info = {
@@ -166,6 +185,21 @@ class TradingController:
                 df_h = bal.get("holdings")
                 if df_h is not None and not df_h.empty:
                     holdings = df_h.to_dict("records")
+
+                # opw00018(계좌잔고)은 보유종목이 없으면 예수금/평가금액을 빈 값으로
+                # 반환한다. 현금만 있는 계좌의 예수금은 opw00001로 보강 조회한다.
+                # (계좌비밀번호 등록이 되어 있어야 정상 동작)
+                try:
+                    dep = self._market_data.get_deposit(self._account)
+                    deposit = int(dep.get("deposit", 0))
+                    avail = int(dep.get("available", 0))
+                    if account_info["total_eval"] == 0 and deposit > 0:
+                        account_info["total_eval"] = deposit
+                    if account_info["available"] == 0 and avail > 0:
+                        account_info["available"] = avail
+                    account_info["deposit"] = deposit
+                except Exception as exc:
+                    logger.warning("get_deposit(opw00001) error: %s", exc)
             except Exception as exc:
                 logger.warning("get_status account error: %s", exc)
 

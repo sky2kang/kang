@@ -66,8 +66,90 @@ def parse_args():
     parser.add_argument("--analyze", default="",
                         help="개별 종목 상세 분석 후 종료 (종목코드, 예: 005930)")
     parser.add_argument("--gui", action="store_true",
-                        help="GUI 대시보드 실행")
+                        help="HTS GUI 실행 (키움 실제 연동)")
+    parser.add_argument("--demo", action="store_true",
+                        help="HTS GUI 데모 모드 (키움 연결 없이 화면만)")
+    parser.add_argument("--balance", action="store_true",
+                        help="모든 계좌의 예수금/평가금액을 출력하고 종료 (진단용)")
+    parser.add_argument("--regpw", action="store_true",
+                        help="계좌비밀번호 등록창을 띄운다 (등록 후 잔고 조회 가능)")
     return parser.parse_args()
+
+
+def run_register_password():
+    """
+    계좌비밀번호 등록창(ShowAccountWindow)을 띄운다.
+    트레이 아이콘을 찾지 못할 때 코드로 직접 등록창을 연다.
+    창에서 비밀번호 입력 → 'AUTO'(또는 전체계좌) 체크 → 등록 → 닫기.
+    """
+    app = QApplication(sys.argv)
+    kiwoom = KiwoomAPI()
+    kiwoom.login()
+    print("\n" + "=" * 60)
+    print("계좌비밀번호 등록창을 띄웁니다.")
+    print("  1) 비밀번호(2728) 입력")
+    print("  2) 'AUTO' 또는 '전체계좌' 체크")
+    print("  3) '등록' 클릭 후 창 닫기")
+    print("=" * 60)
+    kiwoom.dynamicCall("KOA_Functions(QString, QString)", "ShowAccountWindow", "")
+    # 등록창은 모달이 아니므로 이벤트 루프를 잠시 돌려 사용자가 입력하도록 대기
+    print("\n등록을 마치고 창을 닫은 뒤, 이 창에서 Enter 를 누르세요...")
+    app.processEvents()
+    input()
+    print("등록 완료. 이제 'py main.py --balance' 로 확인하세요.")
+
+
+def run_balance_check():
+    """모든 계좌의 예수금(opw00001/opw00018) raw 값을 출력하고 종료 (진단용)"""
+    import time
+    from config.settings import ACCOUNT_PASSWORD
+    app = QApplication(sys.argv)  # noqa: F841  (OCX 사용 위해 필요)
+    kiwoom = KiwoomAPI()
+    kiwoom.login()
+    accounts = kiwoom.get_account_list()
+    pw = ACCOUNT_PASSWORD
+    print("\n" + "=" * 60)
+    print(f"보유 계좌 {len(accounts)}개: {accounts}")
+    print(f"사용 비밀번호(.env KIWOOM_ACCOUNT_PW): {pw!r}")
+    print("=" * 60)
+
+    for acc in accounts:
+        # --- opw00001 예수금상세현황 ---
+        print(f"\n[계좌 {acc}] opw00001 예수금상세현황")
+        time.sleep(0.6)  # TR 과부하(-211) 방지
+        kiwoom.set_input_value("계좌번호", acc)
+        kiwoom.set_input_value("비밀번호", pw)
+        kiwoom.set_input_value("비밀번호입력매체구분", "00")
+        kiwoom.set_input_value("조회구분", "2")
+        ret = kiwoom.comm_rq_data("예수금상세현황", "opw00001", 0, "2001",
+                                  single_fields=["예수금", "주문가능금액", "출금가능금액", "추정예탁자산"])
+        if ret != 0:
+            print(f"  TR 요청 실패 ret={ret}")
+        else:
+            for field, val in kiwoom.tr_data.get("single", {}).items():
+                print(f"  예수금상세현황 {field}={val!r}")
+
+        # --- opw00018 계좌평가잔고내역 (단건 합계) ---
+        print(f"[계좌 {acc}] opw00018 계좌평가잔고내역")
+        time.sleep(0.6)
+        kiwoom.set_input_value("계좌번호", acc)
+        kiwoom.set_input_value("비밀번호", pw)
+        kiwoom.set_input_value("비밀번호입력매체구분", "00")
+        kiwoom.set_input_value("조회구분", "2")
+        ret = kiwoom.comm_rq_data("계좌잔고조회", "opw00018", 0, "2000",
+                                  single_fields=["예수금", "총평가금액", "추정예탁자산",
+                                                 "주문가능금액", "총매입금액"],
+                                  multi_fields=["종목명", "보유수량"])
+        if ret != 0:
+            print(f"  TR 요청 실패 ret={ret}")
+        else:
+            for field, val in kiwoom.tr_data.get("single", {}).items():
+                print(f"  계좌평가잔고내역 {field}={val!r}")
+            print(f"  보유종목 반복건수={len(kiwoom.tr_data.get('multi', []))}")
+    print("\n" + "=" * 60)
+    print("0이 아닌 숫자가 보이면 비밀번호/계좌가 맞는 것입니다.")
+    print("모두 빈 값이면 KIWOOM_ACCOUNT_PW 가 틀렸거나 계좌비밀번호 미등록입니다.")
+    print("=" * 60)
 
 
 def run_analyze(code):
@@ -86,16 +168,33 @@ def run_analyze(code):
 def main():
     args = parse_args()
 
+    # 계좌비밀번호 등록창 모드
+    if args.regpw:
+        run_register_password()
+        return
+
+    # 계좌 잔고 진단 모드 (출력 후 종료)
+    if args.balance:
+        run_balance_check()
+        return
+
     # 개별 종목 분석 모드 (분석 후 종료)
     if args.analyze:
         run_analyze(args.analyze)
         return
 
-    # GUI 대시보드 모드
+    # 데모 모드 (키움 연결 없이 화면만)
+    if args.demo:
+        from gui.main_window import run_standalone
+        logger.info("HTS GUI 데모 모드를 실행합니다.")
+        run_standalone()
+        return
+
+    # GUI 실제 연동 모드
     if args.gui:
-        from gui.dashboard import run_gui
-        logger.info("GUI 대시보드를 실행합니다.")
-        run_gui(controller=None)  # 데모 모드 (실거래 연동은 controller 주입)
+        from gui.main_window import run_with_kiwoom
+        logger.info("HTS GUI를 실행합니다.")
+        run_with_kiwoom()
         return
 
     is_simul = args.simul == "true"

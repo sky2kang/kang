@@ -4,6 +4,11 @@
 import pandas as pd
 from utils.logger import get_logger
 
+try:
+    from config.settings import ACCOUNT_PASSWORD
+except Exception:
+    ACCOUNT_PASSWORD = "0000"
+
 logger = get_logger(__name__)
 
 # 주요 FID 상수
@@ -36,6 +41,66 @@ class MarketDataAPI:
         self.api = kiwoom
 
     # -------------------------------------------------------------------------
+    # 종목코드 / 종목명 변환
+    # -------------------------------------------------------------------------
+    def resolve_code(self, text):
+        """
+        입력값이 종목코드면 그대로, 종목명이면 코드로 변환해 반환.
+        - 6자리 숫자 → 종목코드로 간주
+        - 그 외 → 종목명으로 보고 마스터 매핑에서 코드 검색
+        찾지 못하면 None 반환. (code, name) 튜플 반환.
+        """
+        text = (text or "").strip()
+        if not text:
+            return None, None
+
+        # 6자리 숫자면 코드로 간주
+        if text.isdigit() and len(text) == 6:
+            name = self.api.get_master_code_name(text)
+            return text, (name or text)
+
+        # 종목명 → 코드 (마스터 매핑 사용)
+        try:
+            name_to_code, _ = self.api.build_name_code_map()
+        except Exception as e:
+            logger.warning("종목 마스터 구축 실패: %s", e)
+            return None, None
+
+        # 정확히 일치
+        if text in name_to_code:
+            code = name_to_code[text]
+            return code, text
+
+        # 부분 일치 (대소문자/공백 무시) — 첫 후보
+        norm = text.replace(" ", "").lower()
+        for name, code in name_to_code.items():
+            if name.replace(" ", "").lower() == norm:
+                return code, name
+        for name, code in name_to_code.items():
+            if norm in name.replace(" ", "").lower():
+                return code, name
+
+        return None, None
+
+    def search_stocks(self, keyword, limit=20):
+        """종목명 부분일치 검색 → [(code, name), ...]"""
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return []
+        try:
+            name_to_code, _ = self.api.build_name_code_map()
+        except Exception:
+            return []
+        norm = keyword.replace(" ", "").lower()
+        results = []
+        for name, code in name_to_code.items():
+            if norm in name.replace(" ", "").lower() or keyword in code:
+                results.append((code, name))
+                if len(results) >= limit:
+                    break
+        return results
+
+    # -------------------------------------------------------------------------
     # 현재가 조회 (opt10001 - 주식기본정보)
     # -------------------------------------------------------------------------
     def get_stock_info(self, code):
@@ -46,15 +111,19 @@ class MarketDataAPI:
         반환 dict 의 'available' 가 False 면 시세를 받지 못한 것이다.
         """
         self.api.set_input_value("종목코드", code)
-        self.api.comm_rq_data("주식기본정보", "opt10001", 0, "1000")
+        self.api.comm_rq_data(
+            "주식기본정보", "opt10001", 0, "1000",
+            single_fields=["현재가", "거래량", "등락율"],
+        )
+        single = self.api.tr_data.get("single", {})
 
-        raw_price = self.api.get_comm_data("opt10001", "주식기본정보", 0, "현재가")
-        raw_volume = self.api.get_comm_data("opt10001", "주식기본정보", 0, "거래량")
-        raw_rate = self.api.get_comm_data("opt10001", "주식기본정보", 0, "등락율")
+        raw_price = single.get("현재가", "")
+        raw_volume = single.get("거래량", "")
+        raw_rate = single.get("등락율", "")
 
-        price = _safe_int(raw_price.replace("-", "").replace("+", ""))
-        volume = _safe_int(raw_volume.replace(",", ""))
-        change_rate = _safe_float(raw_rate.replace("%", ""))
+        price = abs(_safe_int(raw_price.replace(",", "").replace("+", "")))
+        volume = abs(_safe_int(raw_volume.replace(",", "").replace("+", "")))
+        change_rate = _safe_float(raw_rate.replace(",", "").replace("+", "").replace("%", ""))
 
         return {
             "code": code,
@@ -83,34 +152,31 @@ class MarketDataAPI:
 
         rows = []
         prev_next = 0
+        ohlcv_fields = ["일자", "시가", "고가", "저가", "현재가", "거래량"]
 
         # 최대 20페이지 안전장치 + TR 요청 실패 시 즉시 중단 (무한루프/과부하 방지)
         for _page in range(20):
-            ret = self.api.comm_rq_data("주식일봉차트조회", "opt10081", int(prev_next), "1001")
+            ret = self.api.comm_rq_data(
+                "주식일봉차트조회", "opt10081", int(prev_next), "1001",
+                multi_fields=ohlcv_fields,
+            )
             if ret != 0:
                 logger.warning(f"[{code}] 일봉 TR 요청 실패(ret={ret}) - 과부하/타임아웃 가능. "
                                f"잠시 후 재시도하세요.")
                 break
-            cnt = self.api.get_repeat_cnt("opt10081", "주식일봉차트조회")
-            if cnt == 0:
+            multi = self.api.tr_data.get("multi", [])
+            if not multi:
                 logger.warning(f"[{code}] 일봉 데이터 0건 수신 (거래정지/신규상장 또는 잘못된 종목코드)")
                 break
 
-            for i in range(cnt):
-                date = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "일자")
-                open_p = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "시가")
-                high = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "고가")
-                low = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "저가")
-                close = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "현재가")
-                volume = self.api.get_comm_data("opt10081", "주식일봉차트조회", i, "거래량")
-
+            for row in multi:
                 rows.append({
-                    "date": date.strip(),
-                    "open": abs(int(open_p)),
-                    "high": abs(int(high)),
-                    "low": abs(int(low)),
-                    "close": abs(int(close)),
-                    "volume": abs(int(volume)),
+                    "date": row.get("일자", "").strip(),
+                    "open": abs(int(row.get("시가", "0") or "0")),
+                    "high": abs(int(row.get("고가", "0") or "0")),
+                    "low": abs(int(row.get("저가", "0") or "0")),
+                    "close": abs(int(row.get("현재가", "0") or "0")),
+                    "volume": abs(int(row.get("거래량", "0") or "0")),
                 })
 
             prev_next = self.api.tr_data.get("prev_next", "0")
@@ -134,25 +200,62 @@ class MarketDataAPI:
         self.api.set_input_value("종목코드", code)
         self.api.set_input_value("틱범위", str(tick_scope))
         self.api.set_input_value("수정주가구분", "1")
-        self.api.comm_rq_data("주식분봉차트조회", "opt10080", 0, "1002")
-
-        cnt = self.api.get_repeat_cnt("opt10080", "주식분봉차트조회")
+        self.api.comm_rq_data(
+            "주식분봉차트조회", "opt10080", 0, "1002",
+            multi_fields=["체결시간", "현재가", "거래량"],
+        )
         rows = []
-        for i in range(cnt):
-            dt = self.api.get_comm_data("opt10080", "주식분봉차트조회", i, "체결시간")
-            close = self.api.get_comm_data("opt10080", "주식분봉차트조회", i, "현재가")
-            volume = self.api.get_comm_data("opt10080", "주식분봉차트조회", i, "거래량")
-            rows.append({"datetime": dt.strip(), "close": abs(int(close)),
-                         "volume": abs(int(volume))})
+        for row in self.api.tr_data.get("multi", []):
+            rows.append({
+                "datetime": row.get("체결시간", "").strip(),
+                "close": abs(int(row.get("현재가", "0") or "0")),
+                "volume": abs(int(row.get("거래량", "0") or "0")),
+            })
 
         df = pd.DataFrame(rows)
+        if df.empty:
+            return pd.DataFrame(columns=["datetime", "close", "volume"])
         df["datetime"] = pd.to_datetime(df["datetime"], format="%Y%m%d%H%M%S")
         return df.sort_values("datetime").reset_index(drop=True)
 
     # -------------------------------------------------------------------------
+    # 예수금 상세 조회 (opw00001) - 보유종목이 없어도 예수금/주문가능금액 반환
+    # -------------------------------------------------------------------------
+    def get_deposit(self, account, password=ACCOUNT_PASSWORD):
+        """
+        예수금상세현황요청. 보유종목 유무와 무관하게 예수금/주문가능금액 반환.
+        반환: {deposit: int, available: int}
+        데이터는 OnReceiveTrData 콜백 안에서 읽어야 안정적이므로 single_fields 로 전달.
+        """
+        self.api.set_input_value("계좌번호", account)
+        self.api.set_input_value("비밀번호", password)
+        self.api.set_input_value("비밀번호입력매체구분", "00")
+        self.api.set_input_value("조회구분", "2")
+        self.api.comm_rq_data(
+            "예수금상세현황", "opw00001", 0, "2001",
+            single_fields=["예수금", "출금가능금액", "주문가능금액"],
+        )
+
+        single = self.api.tr_data.get("single", {})
+        logger.info("opw00001 single=%s", single)
+
+        def _to_int(s):
+            s = (s or "").replace(",", "").lstrip("0") or "0"
+            try:
+                return int(s)
+            except ValueError:
+                return 0
+
+        deposit = _to_int(single.get("예수금"))
+        ordable = _to_int(single.get("주문가능금액"))
+        available = _to_int(single.get("출금가능금액"))
+        avail_val = ordable or available
+        return {"deposit": deposit, "available": avail_val}
+
+    # -------------------------------------------------------------------------
     # 계좌 잔고 조회 (opw00018)
     # -------------------------------------------------------------------------
-    def get_account_balance(self, account, is_simul=True):
+    def get_account_balance(self, account, password=None, is_simul=True):
         """
         계좌 잔고 조회
         반환: {summary: dict, holdings: DataFrame}
@@ -162,14 +265,25 @@ class MarketDataAPI:
         (미등록 시 조회 시 에러 코드 44 발생)
         """
         self.api.set_input_value("계좌번호", account)
-        self.api.set_input_value("비밀번호", "")            # AOD에 등록된 비밀번호 사용
+        # 기본은 빈 값 → AOD(계좌비밀번호 저장)에 등록된 비밀번호 사용
+        self.api.set_input_value("비밀번호", password or "")
         self.api.set_input_value("비밀번호입력매체구분", "00")
         self.api.set_input_value("조회구분", "2")
-        self.api.comm_rq_data("계좌잔고조회", "opw00018", 0, "2000")
+        self.api.comm_rq_data(
+            "계좌잔고조회", "opw00018", 0, "2000",
+            single_fields=["총평가금액", "총수익률(%)", "주문가능금액"],
+            multi_fields=["종목명", "종목번호", "보유수량", "매입단가", "수익률(%)"],
+        )
 
-        total_eval = self.api.get_comm_data("opw00018", "계좌잔고조회", 0, "총평가금액").replace(",", "")
-        total_profit = self.api.get_comm_data("opw00018", "계좌잔고조회", 0, "총수익률(%)").replace(",", "")
-        available = self.api.get_comm_data("opw00018", "계좌잔고조회", 0, "주문가능금액").replace(",", "")
+        single = self.api.tr_data.get("single", {})
+        multi = self.api.tr_data.get("multi", [])
+
+        def _num(s):
+            return (s or "").replace(",", "").strip()
+
+        total_eval = _num(single.get("총평가금액"))
+        total_profit = _num(single.get("총수익률(%)"))
+        available = _num(single.get("주문가능금액"))
 
         summary = {
             "total_eval": int(total_eval) if total_eval else 0,
@@ -177,17 +291,14 @@ class MarketDataAPI:
             "available": int(available) if available else 0,
         }
 
-        cnt = self.api.get_repeat_cnt("opw00018", "계좌잔고조회")
         holdings = []
-        for i in range(cnt):
-            name = self.api.get_comm_data("opw00018", "계좌잔고조회", i, "종목명")
-            code = self.api.get_comm_data("opw00018", "계좌잔고조회", i, "종목번호").replace("A", "")
-            qty = self.api.get_comm_data("opw00018", "계좌잔고조회", i, "보유수량").replace(",", "")
-            avg_price = self.api.get_comm_data("opw00018", "계좌잔고조회", i, "매입단가").replace(",", "")
-            profit_rate = self.api.get_comm_data("opw00018", "계좌잔고조회", i, "수익률(%)").replace(",", "")
+        for row in multi:
+            qty = _num(row.get("보유수량"))
+            avg_price = _num(row.get("매입단가"))
+            profit_rate = _num(row.get("수익률(%)"))
             holdings.append({
-                "name": name.strip(),
-                "code": code.strip(),
+                "name": (row.get("종목명") or "").strip(),
+                "code": (row.get("종목번호") or "").replace("A", "").strip(),
                 "qty": int(qty) if qty else 0,
                 "avg_price": int(avg_price) if avg_price else 0,
                 "profit_rate": float(profit_rate) if profit_rate else 0.0,
