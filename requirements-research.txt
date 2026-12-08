@@ -1,0 +1,9 @@
+# 예측 연구 파이프라인(prediction/, run_prediction.py) 전용 — 64비트 Python 에 설치
+# 키움 자동매매용 requirements.txt(32비트)와 분리한다.
+pandas>=2.0
+numpy>=1.24
+
+# 선택: 설치하면 해당 모델이 자동으로 켜진다. 없으면 건너뛴다.
+lightgbm>=4.0
+# GRU 모델 (CPU 판이면 충분)
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu

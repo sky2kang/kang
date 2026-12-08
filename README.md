@@ -103,6 +103,11 @@ python main.py --simul false
 `python run_backtest.py 005930` — MA vs RSI 전략을 과거 데이터로 시뮬레이션하여
 수익률·승률·최대낙폭(MDD)을 비교하고 추천 전략을 알려줍니다.
 
+### 수익률·변동성 예측 연구 (64비트)
+`python run_prediction.py --demo` — 가격 대신 다음날 수익률·상승확률·5일 변동성을 예측하고,
+Naive·로지스틱·LightGBM·GRU 를 연 단위 walk-forward 와 거래비용 차감 백테스트로 비교합니다.
+사용법과 결과 해석은 [docs/예측모델_연구파이프라인.md](docs/예측모델_연구파이프라인.md) 를 보세요.
+
 ---
 
 ## 조건검색식 기반 자동매매 (실전형) ⭐
@@ -177,6 +182,9 @@ COND_TAKE_PROFIT_RATE=0.05   # 조건검색 익절 (+5%)
 kang/
 ├── main.py                  # 메인 실행 진입점
 ├── run_backtest.py          # 전략 백테스트 실행
+├── export_ohlcv.py          # 키움 일봉 → CSV (예측 연구용 데이터 수집)
+├── run_prediction.py        # 수익률·변동성 예측 walk-forward 검증 (64비트)
+├── requirements-research.txt # 예측 연구용 패키지 (64비트)
 ├── setup_wizard.py          # 설정 마법사 (.env 자동생성)
 ├── setup.bat                # 초기 설치 (더블클릭)
 ├── run.bat                  # 자동매매 실행 (자동 재시작)
@@ -202,6 +210,10 @@ kang/
 │
 ├── backtest/
 │   └── engine.py            # 백테스트 엔진 (수익률/승률/MDD)
+│
+├── prediction/              # 예측 연구 파이프라인 (feature/모델/walk-forward/비용 백테스트)
+├── tests/
+│   └── test_prediction.py   # 누수·비용 계산 검증 (python -m unittest)
 │
 ├── gui/
 │   └── dashboard.py         # PyQt5 GUI 대시보드
