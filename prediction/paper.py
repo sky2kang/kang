@@ -66,6 +66,14 @@ def make_signals(bundle, panel, market=None, events=None, asof=None, log=print):
 
     ds, meta = build_dataset(panel, market, events, bundle.label_cost, bundle.execution)
     bundle.check_features(ds.feature_names)
+    bt = bundle.backtest
+    todo = [n for n, on in (("최소 보유기간", getattr(bt, "min_hold_days", 0)),
+                            ("순위 선택", getattr(bt, "top_frac", 0)),
+                            ("시장 국면 필터", getattr(bt, "regime_filter", False)),
+                            ("업종 상한", getattr(bt, "max_sector_weight", 0))) if on]
+    if todo:
+        log("경고: paper trading 신호는 아직 " + ", ".join(todo) + " 을(를) 적용하지 않습니다 "
+            "(매수 임계값·리밸런싱 주기·무거래 구간만 적용). 백테스트와 결과가 다를 수 있습니다.")
     dates = pd.to_datetime(meta["date"])
     asof = dates.max() if asof is None else pd.Timestamp(asof)
     idx = np.where(dates.to_numpy() == np.datetime64(asof))[0]

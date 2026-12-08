@@ -623,6 +623,11 @@ class AnalysisTab(QWidget):
         self.susp_csv.setToolTip("선택 사항. 거래정지 구간 (열: code, suspended_from, suspended_to)\n"
                                  "정지일에는 사고팔 수 없다")
         df_.addRow("거래정지 (선택)", self.susp_csv)
+        self.sectors_csv = PathEdit("", mode="file", filt="CSV (*.csv)")
+        self.sectors_csv.edit.setPlaceholderText("업종 상한·업종 상대강도에 사용")
+        self.sectors_csv.setToolTip("선택 사항. 업종 분류 (열: code, sector)\n"
+                                    "업종 상대강도 feature 와 업종별 비중 상한에 쓴다")
+        df_.addRow("업종 (선택)", self.sectors_csv)
         left.addWidget(dbox)
 
         vbox = QGroupBox("검증 기간 (walk-forward)")
@@ -654,10 +659,17 @@ class AnalysisTab(QWidget):
         vg.addWidget(self.train_window, 2, 1)
         vg.addWidget(QLabel("첫 학습 연도"), 3, 0)
         vg.addWidget(self.first_train, 3, 1)
+        self.holdout = QSpinBox()
+        self.holdout.setRange(2005, 2100)
+        self.holdout.setValue(this_year)
+        self.holdout.setToolTip("[실험 비교] 에서 끝까지 남겨 둘 연도.\n"
+                                "실험은 이 연도 앞의 테스트 연도로만 비교하고, 이 연도 데이터는 읽지 않는다")
+        vg.addWidget(QLabel("holdout 연도 (실험용)"), 4, 0)
+        vg.addWidget(self.holdout, 4, 1)
         self.split_hint = QLabel("")
         self.split_hint.setStyleSheet(f"color:{C_DIM};")
         self.split_hint.setWordWrap(True)
-        vg.addWidget(self.split_hint, 4, 0, 1, 2)
+        vg.addWidget(self.split_hint, 5, 0, 1, 2)
         for w in (self.test_from, self.test_to, self.train_window, self.first_train):
             w.valueChanged.connect(self._update_split_hint)
         self.mode.currentIndexChanged.connect(self._update_split_hint)
@@ -746,7 +758,61 @@ class AnalysisTab(QWidget):
         self.band.setToolTip("리밸런싱 날에도 목표 비중과 현재 비중 차이가 이 값(%p)보다 작으면 거래하지 않는다.\n"
                              "신규 매수와 전량 매도는 그대로 한다")
         tf.addRow("무거래 구간 (%p)", self.band)
+        self.label_margin = self._pct_spin(0, 0.1, maximum=5)
+        self.label_margin.setDecimals(2)
+        self.label_margin.setToolTip("상승 라벨 기준 = 왕복 거래비용 + 이 값(%).\n"
+                                     "비용을 겨우 넘는 상승은 실거래에서 남지 않으므로 여유를 둔다 (예: 0.5)")
+        tf.addRow("라벨 안전 마진 (%)", self.label_margin)
         left.addWidget(tbox)
+
+        rbox = QGroupBox("매수·보유 규칙·위험 한도")
+        rf = QFormLayout(rbox)
+        self.min_hold = QSpinBox()
+        self.min_hold.setRange(0, 60)
+        self.min_hold.setSuffix(" 일")
+        self.min_hold.setSpecialValueText("없음")
+        self.min_hold.setToolTip("산 뒤 이 거래일 수가 지나기 전에는 팔지 않는다 (유니버스 이탈은 예외)")
+        rf.addRow("최소 보유기간", self.min_hold)
+        self.hold_gap_q = QDoubleSpinBox()
+        self.hold_gap_q.setRange(0, 0.4)
+        self.hold_gap_q.setSingleStep(0.05)
+        self.hold_gap_q.setDecimals(2)
+        self.hold_gap_q.setSpecialValueText("없음 (매수 = 매도 기준)")
+        self.hold_gap_q.setToolTip("보유 중인 종목은 매수 기준 분위수보다 이만큼 낮은 점수까지 계속 보유한다.\n"
+                                   "예: 매수 기준 상위 30%(분위수 0.7), 0.1 이면 상위 40%까지 유지")
+        rf.addRow("매도 기준 완화 (분위수)", self.hold_gap_q)
+        self.top_frac = self._pct_spin(0, 5, maximum=100)
+        self.top_frac.setDecimals(0)
+        self.top_frac.setSpecialValueText("끔 (점수 임계값 방식)")
+        self.top_frac.setToolTip("점수 절대값 대신 그날 종목 간 순위로 고른다. 예: 20 = 상위 20% 종목 매수")
+        rf.addRow("순위 선택 상위 (%)", self.top_frac)
+        self.hold_gap = self._pct_spin(10, 5, maximum=50)
+        self.hold_gap.setDecimals(0)
+        self.hold_gap.setToolTip("순위 선택에서 보유 중인 종목은 상위 (선택 비율 + 이 값)% 안이면 유지한다")
+        rf.addRow("순위 보유 유지 여유 (%p)", self.hold_gap)
+        self.regime = QCheckBox("시장 국면 필터")
+        self.regime.setToolTip("시장 지수가 20일 이동평균 아래면 총 비중을 줄이고,\n"
+                               "시장 변동성이 평소(직전 1년 중앙값)의 1.5배를 넘으면 신규 매수를 하지 않는다.\n"
+                               "시장 기준 CSV 가 없으면 종목 동일가중 지수로 판단한다")
+        self.regime_scale = self._pct_spin(50, 10, maximum=100)
+        self.regime_scale.setDecimals(0)
+        self.regime_scale.setToolTip("시장이 20일선 아래일 때 총 비중 상한 (%)")
+        rrow = QHBoxLayout()
+        rrow.addWidget(self.regime)
+        rrow.addWidget(QLabel("20일선 아래 비중"))
+        rrow.addWidget(self.regime_scale)
+        rrow.addWidget(QLabel("%"))
+        rf.addRow(rrow)
+        self.max_gross = self._pct_spin(100, 5, maximum=100)
+        self.max_gross.setDecimals(0)
+        self.max_gross.setToolTip("총 투자 비중 상한. 80 이면 현금을 20% 이상 남긴다")
+        rf.addRow("총 비중 상한 (%)", self.max_gross)
+        self.max_sector = self._pct_spin(0, 5, maximum=100)
+        self.max_sector.setDecimals(0)
+        self.max_sector.setSpecialValueText("제한 없음")
+        self.max_sector.setToolTip("업종별 총 비중 상한. 업종 CSV 가 있어야 쓴다 (데모에서는 무시)")
+        rf.addRow("업종 상한 (%)", self.max_sector)
+        left.addWidget(rbox)
         left.addStretch()
 
         right = QVBoxLayout()
@@ -779,6 +845,17 @@ class AnalysisTab(QWidget):
         btns.addWidget(self.btn_demo, 2)
         btns.addWidget(self.btn_stop, 1)
         right.addLayout(btns)
+        ebtns = QHBoxLayout()
+        self.btn_exp = QPushButton("실험 비교 (기준 + A~H)")
+        self.btn_exp.setToolTip("지금 설정을 기준으로 규칙을 하나씩 바꿔 비교한다 (run_experiments.py).\n"
+                                "A 주간 리밸런싱, B 최소 보유 5일, C 매도 기준 완화, D 라벨 마진 0.5%,\n"
+                                "E 순위 상위 20%, F 시장 국면 필터, G 위험 한도, H 모두 결합.\n"
+                                "holdout 연도는 쓰지 않는다. 결과: <결과 폴더>/experiments")
+        self.btn_exp.clicked.connect(lambda: self.run(demo=self.exp_demo.isChecked(), experiments=True))
+        self.exp_demo = QCheckBox("합성 데이터로")
+        ebtns.addWidget(self.btn_exp, 3)
+        ebtns.addWidget(self.exp_demo, 1)
+        right.addLayout(ebtns)
         log_box = QGroupBox("진행 로그")
         ll = QVBoxLayout(log_box)
         self.runner = ProcessRunner()
@@ -864,10 +941,22 @@ class AnalysisTab(QWidget):
                 "--horizon", str(self.horizon.value()),
                 "--rebalance", *self.rebalance_days(),
                 "--no-trade-band", f"{self.band.value() / 100:.4f}",
-                "--out", self.out_dir.text()]
+                "--label-margin", f"{self.label_margin.value() / 100:.5f}",
+                "--min-hold", str(self.min_hold.value()),
+                "--hold-gap-q", f"{self.hold_gap_q.value():.3f}",
+                "--top-frac", f"{self.top_frac.value() / 100:.4f}",
+                "--hold-gap", f"{self.hold_gap.value() / 100:.4f}",
+                "--regime-scale", f"{self.regime_scale.value() / 100:.4f}",
+                "--max-gross", f"{self.max_gross.value() / 100:.4f}",
+                "--max-sector-weight", f"{self.max_sector.value() / 100:.4f}"]
+        if self.regime.isChecked():
+            args.append("--regime-filter")
         return models, args
 
-    def run(self, demo=False):
+    def exp_dir(self):
+        return str(Path(self.out_dir.text()) / "experiments")
+
+    def run(self, demo=False, experiments=False):
         if not self.check_python():
             QMessageBox.warning(self, "확인", "분석용 Python 경로를 확인하세요.")
             return
@@ -879,8 +968,12 @@ class AnalysisTab(QWidget):
         if a > b:
             QMessageBox.warning(self, "확인", "테스트 연도 범위를 확인하세요.")
             return
+        script = "run_experiments.py" if experiments else "run_prediction.py"
+        out = self.exp_dir() if experiments else self.out_dir.text()
+        common = [*common, "--out", out]
+        self.experiments = experiments
         if demo:
-            args = ["run_prediction.py", "--demo", *common]
+            args = [script, "--demo", *common]
             self.n_folds = 3
         else:
             d = self.data_dir.text()
@@ -888,7 +981,7 @@ class AnalysisTab(QWidget):
                 QMessageBox.warning(self, "확인", f"{d} 에 CSV 가 없습니다. [데이터] 탭에서 먼저 받으세요.")
                 return
             years = [str(y) for y in range(a, b + 1)]
-            args = ["run_prediction.py", "--data-dir", d, "--test-years", *years,
+            args = [script, "--data-dir", d, "--test-years", *years,
                     "--mode", self.mode.currentText(),
                     "--train-window", str(self.train_window.value())]
             mk = self.market_csv.text()
@@ -900,21 +993,32 @@ class AnalysisTab(QWidget):
             ev = self.events_csv.text()
             if ev:
                 args += ["--events", ev]
-            for flag, w in (("--universe", self.universe_csv), ("--suspensions", self.susp_csv)):
+            for flag, w in (("--universe", self.universe_csv), ("--suspensions", self.susp_csv),
+                            ("--sectors", self.sectors_csv)):
                 if w.text():
                     args += [flag, w.text()]
+            if experiments:
+                if self.holdout.value() <= a:
+                    QMessageBox.warning(self, "확인", "holdout 연도가 테스트 시작 연도보다 뒤여야 합니다.")
+                    return
+                args += ["--holdout-year", str(self.holdout.value())]
             if self.first_train.value():
                 args += ["--first-train-year", str(self.first_train.value())]
             args += common
             self.n_folds = len(years)
         self.fold_i = 0
-        self.btn_run.setEnabled(False)
-        self.btn_demo.setEnabled(False)
+        for b in (self.btn_run, self.btn_demo, self.btn_exp):
+            b.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self.win.save_settings()
         self.runner.start(self.py64.text(), args, self._on_line, self._on_done)
 
     def _on_line(self, ln):
+        if getattr(self, "experiments", False):
+            if ln.startswith("━━━ 실험"):
+                self.fold_i += 1
+                self.runner.set_progress(self.fold_i - 1, 9)
+            return
         if re.match(r"\[test\d{4}\]", ln):
             self.fold_i += 1
             self.runner.set_progress(self.fold_i - 1, self.n_folds + 1)
@@ -922,12 +1026,14 @@ class AnalysisTab(QWidget):
             self.runner.set_progress(self.n_folds, self.n_folds + 1)
 
     def _on_done(self, ok):
-        self.btn_run.setEnabled(True)
-        self.btn_demo.setEnabled(True)
+        for b in (self.btn_run, self.btn_demo, self.btn_exp):
+            b.setEnabled(True)
         self.btn_stop.setEnabled(False)
         if ok:
             self.win.results_tab.out_dir.setText(self.out_dir.text())
             self.win.results_tab.load()
+            if getattr(self, "experiments", False):
+                self.win.results_tab.sub.setCurrentWidget(self.win.results_tab.exp_w)
             self.win.tabs.setCurrentWidget(self.win.results_tab)
 
 
@@ -940,8 +1046,14 @@ BT_COLS = [("cagr", "CAGR"), ("sharpe", "Sharpe"), ("mdd", "MDD"), ("calmar", "C
            ("payoff", "손익비"), ("turnover_ann", "연 회전율"),
            ("breakeven_cost_bps", "손익분기 비용(bps)"), ("excess_cagr", "초과 CAGR")]
 ROW_LABELS = {"selected": "선택 전략", "cash": "현금", "equal_weight": "동일가중 보유",
-              "market": "시장 ETF 보유"}
-BASE_ROWS = ("cash", "equal_weight", "market")
+              "market": "시장 ETF 보유", "equal_weight_matched": "동일가중 (같은 비중)",
+              "market_matched": "시장 ETF (같은 비중)"}
+BASE_ROWS = ("cash", "equal_weight", "market", "equal_weight_matched", "market_matched")
+EXP_COLS = [("exp", "실험"), ("change", "바꾼 것"), ("cagr", "CAGR"), ("gross_cagr", "비용 전 CAGR"),
+            ("sharpe", "Sharpe"), ("mdd", "MDD"), ("turnover_ann", "연 회전율"),
+            ("exposure", "평균 비중"), ("matched_cagr", "같은 비중 기준선 CAGR"),
+            ("top2_share", "상위 2종목 기여"), ("dsr", "DSR"), ("pbo", "PBO"),
+            ("years_positive", "양수 연도"), ("goals_met", "1단계 목표")]
 
 
 def _fmt(col, v):
@@ -1072,6 +1184,24 @@ class ResultsTab(QWidget):
         v2.addWidget(self.cost_table)
         self.sub.addTab(w2, "비용 민감도")
 
+        # 실험 비교
+        self.exp_w = QWidget()
+        ve = QVBoxLayout(self.exp_w)
+        labe = QLabel("규칙을 하나씩 바꾼 실험 (holdout 연도 제외, 비용 차감). 1단계 목표 = 연 회전율 ≤ 5배, "
+                      "비용 후 CAGR > 0, 같은 평균 비중의 동일가중·시장 보유보다 CAGR 높음, 상위 2종목 기여 < 60%. "
+                      "Sharpe 는 비중을 줄여도 같으므로 평균 비중이 낮은 실험은 CAGR·MDD 를 같은 비중 기준선과 비교한다. "
+                      "결과 폴더/experiments 에서 읽는다.")
+        labe.setWordWrap(True)
+        labe.setStyleSheet(f"color:{C_DIM};")
+        ve.addWidget(labe)
+        self.exp_table = _make_table([h for _, h in EXP_COLS])
+        ve.addWidget(self.exp_table, 3)
+        self.holdout_label = QLabel("holdout: 아직 확인하지 않음 — 연구를 마친 뒤 실험 하나만 골라 "
+                                    "python run_experiments.py ... --final <실험> 으로 한 번 확인")
+        self.holdout_label.setWordWrap(True)
+        ve.addWidget(self.holdout_label)
+        self.sub.addTab(self.exp_w, "실험 비교")
+
         # 리포트
         self.report = QPlainTextEdit()
         self.report.setReadOnly(True)
@@ -1084,10 +1214,50 @@ class ResultsTab(QWidget):
         base = Path(d) if os.path.isabs(d) else ROOT / d
         return base / name
 
+    def _load_experiments(self):
+        self.exp_table.setRowCount(0)
+        f = self._path("experiments/experiments.csv")
+        if not f.is_file():
+            f = self._path("experiments.csv")
+        if not f.is_file():
+            return False
+        df = pd.read_csv(f, encoding="utf-8-sig").drop_duplicates("exp", keep="last")
+        self.exp_table.setRowCount(len(df))
+        for i, (_, r) in enumerate(df.iterrows()):
+            for j, (c, _) in enumerate(EXP_COLS):
+                v = r.get(c, float("nan"))
+                color = None
+                if c in ("cagr", "gross_cagr", "mdd", "matched_cagr"):
+                    txt = "-" if pd.isna(v) else f"{v:+.1%}"
+                    if c == "cagr" and not pd.isna(v):
+                        color = C_RED if v > 0 else C_ACCENT
+                elif c in ("exposure", "top2_share"):
+                    txt = "-" if pd.isna(v) else f"{v:.0%}"
+                elif c in ("sharpe", "turnover_ann", "dsr", "pbo"):
+                    txt = "-" if pd.isna(v) else f"{v:.2f}"
+                    if c == "turnover_ann" and not pd.isna(v):
+                        color = C_GREEN if v <= 5 else C_DIM
+                else:
+                    txt = str(v)
+                    if c == "goals_met" and txt.startswith("4/"):
+                        color = C_GREEN
+                align = Qt.AlignLeft | Qt.AlignVCenter if c == "change" else Qt.AlignCenter
+                self.exp_table.setItem(i, j, _num_item(txt, align, color=color, bold=c == "exp"))
+        hf = f.parent / "holdout.csv"
+        if hf.is_file():
+            h = pd.read_csv(hf, encoding="utf-8-sig").iloc[-1]
+            self.holdout_label.setText(
+                f"holdout {int(h['holdout_year'])} (실험 {h['exp']}): CAGR {h['cagr']:+.1%}, "
+                f"Sharpe {h['sharpe']:.2f}, 회전율 {h['turnover_ann']:.1f}배, "
+                f"같은 비중 기준선 {h['matched_cagr']:+.1%}, 목표 {h['goals_met']}")
+        return True
+
     def load(self):
+        has_exp = self._load_experiments()
         p = self._path("backtest_summary.csv")
         if not p.is_file():
-            self.summary.setText(f"결과가 없습니다: {p}")
+            self.summary.setText(f"결과가 없습니다: {p}" + (" ([실험 비교] 탭에 실험 결과가 있습니다)"
+                                                         if has_exp else ""))
             return
         bt = pd.read_csv(p, index_col=0)
         if "selected" in bt.index:
@@ -1395,6 +1565,17 @@ class PredictionWindow(QMainWindow):
             "horizon": (a.horizon.value, a.horizon.setValue),
             "rebalance": (a.rebalance.text, a.rebalance.setText),
             "band": (a.band.value, a.band.setValue),
+            "label_margin": (a.label_margin.value, a.label_margin.setValue),
+            "min_hold": (a.min_hold.value, a.min_hold.setValue),
+            "hold_gap_q": (a.hold_gap_q.value, a.hold_gap_q.setValue),
+            "top_frac": (a.top_frac.value, a.top_frac.setValue),
+            "hold_gap": (a.hold_gap.value, a.hold_gap.setValue),
+            "regime": (a.regime.isChecked, a.regime.setChecked),
+            "regime_scale": (a.regime_scale.value, a.regime_scale.setValue),
+            "max_gross": (a.max_gross.value, a.max_gross.setValue),
+            "max_sector": (a.max_sector.value, a.max_sector.setValue),
+            "sectors_csv": (a.sectors_csv.text, a.sectors_csv.setText),
+            "holdout": (a.holdout.value, a.holdout.setValue),
             "out_dir": (a.out_dir.text, a.out_dir.setText),
         }
 

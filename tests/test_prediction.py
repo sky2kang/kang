@@ -13,7 +13,7 @@ import pandas as pd
 from prediction import data as D
 from prediction import models as M
 from prediction.backtest import BacktestConfig, CostModel, run_backtest
-from prediction.features import add_market_features, build_features
+from prediction.features import add_market_features, build_features, market_state
 from prediction.metrics import auc, rank_ic
 from prediction.pipeline import PipelineConfig, build_dataset, run
 from prediction.splits import walk_forward
@@ -147,6 +147,77 @@ class TestTradingFrequency(unittest.TestCase):
         self.assertGreater(no_band["turnover"].iloc[1], 0)       # 비중 조금 줄이는 거래
         self.assertEqual(band["turnover"].iloc[1], 0)            # 구간 안이라 거래 없음
         self.assertEqual(band["turnover"].iloc[0], no_band["turnover"].iloc[0])  # 신규 매수는 그대로
+
+
+class TestTradingRules(unittest.TestCase):
+    """2차 리뷰: 최소 보유기간, 매수·매도 기준 분리, 순위 선택, 시장 국면, 업종 상한"""
+    def _flip(self, n=6):
+        # A 의 점수가 매일 기준을 넘었다 내려갔다 한다
+        dates = pd.bdate_range("2024-01-01", periods=n)
+        return pd.DataFrame({"date": dates, "code": "A",
+                             "score": [1.0, -1.0] * (n // 2), "fwd_ret_1": 0.0, "vol_hat": 0.02})
+
+    def _held(self, pred, cfg):
+        return run_backtest(pred, cfg)["daily"]["exposure"].round(6).tolist()
+
+    def test_min_hold_days(self):
+        cfg = BacktestConfig(threshold=0.0, sizing="equal", max_weight=1.0)
+        self.assertEqual(self._held(self._flip(), cfg), [1, 0, 1, 0, 1, 0])
+        # 산 다음날은 팔지 않는다 → 거래일이 6일 → 3일
+        self.assertEqual(self._held(self._flip(), cfg.with_(min_hold_days=2)), [1, 1, 1, 0, 1, 1])
+        d = run_backtest(self._flip(), cfg.with_(min_hold_days=2))["daily"]
+        self.assertEqual((d["turnover"] > 0).sum(), 3)
+
+    def test_hold_threshold_lower_than_buy(self):
+        pred = self._flip().assign(score=[1.0, 0.3, 0.3, -0.5, 1.0, 0.3])
+        cfg = BacktestConfig(threshold=0.5, sizing="equal", max_weight=1.0)
+        self.assertEqual(self._held(pred, cfg), [1, 0, 0, 0, 1, 0])
+        # 보유 중이면 0.2 만 넘어도 유지 (hold_score = score - 0.2 > 0.5 - 0.5 로 표현)
+        ph = pred.assign(score=pred["score"] - 0.5, hold_score=pred["score"] - 0.2)
+        self.assertEqual(self._held(ph, cfg.with_(threshold=0.0)), [1, 1, 1, 0, 1, 1])
+
+    def test_rank_selection_top_frac(self):
+        dates = pd.bdate_range("2024-01-01", periods=3)
+        codes = list("ABCDEFGHIJ")
+        rows = [{"date": d, "code": c, "score": -i, "fwd_ret_1": 0.0, "vol_hat": 0.02}
+                for d in dates for i, c in enumerate(codes)]
+        pred = pd.DataFrame(rows)
+        cfg = BacktestConfig(threshold=99.0, sizing="equal", max_weight=1.0, top_frac=0.2)
+        r = run_backtest(pred, cfg)
+        # 점수 절대값(임계값 99)과 무관하게 상위 20% = 2종목
+        self.assertAlmostEqual(r["daily"]["exposure"].iloc[0], 2 / 10)
+        self.assertEqual(set(r["contrib"].index[r["contrib"].abs() >= 0]) >= {"A", "B"}, True)
+
+    def test_regime_filter(self):
+        dates = pd.bdate_range("2024-01-01", periods=4)
+        pred = pd.DataFrame({"date": dates, "code": "A", "score": 1.0, "fwd_ret_1": 0.0,
+                             "vol_hat": 0.02, "mkt_risk_off": [0, 1, 0, 0],
+                             "mkt_vol_spike": [1, 0, 0, 0]})
+        cfg = BacktestConfig(threshold=0.0, sizing="equal", max_weight=1.0)
+        self.assertEqual(self._held(pred, cfg), [1, 1, 1, 1])
+        # 첫날 변동성 급등 → 신규 매수 없음, 둘째 날 20일선 아래 → 비중 절반
+        self.assertEqual(self._held(pred, cfg.with_(regime_filter=True, regime_scale=0.5)),
+                         [0, 0.5, 1, 1])
+
+    def test_sector_cap(self):
+        dates = pd.bdate_range("2024-01-01", periods=2)
+        pred = pd.DataFrame([{"date": d, "code": c, "sector": s, "score": 1.0, "fwd_ret_1": 0.0,
+                              "vol_hat": 0.02} for d in dates
+                             for c, s in (("A", "반도체"), ("B", "반도체"), ("C", "은행"))])
+        cfg = BacktestConfig(threshold=0.0, sizing="equal", max_weight=1.0)
+        self.assertAlmostEqual(self._held(pred, cfg)[0], 1.0)
+        # 반도체 2/3 → 0.4 로 제한, 은행 1/3 그대로
+        self.assertAlmostEqual(self._held(pred, cfg.with_(max_sector_weight=0.4))[0],
+                               0.4 + 1 / 3, places=5)
+
+    def test_market_state_uses_past_only(self):
+        panel, market = D.make_synthetic(n_days=400, codes=("A", "B"), seed=3)
+        full = market_state(panel, market)
+        cut = panel["date"] <= panel["date"].iloc[len(panel) // 2]
+        part = market_state(panel[cut], market[market["date"] <= panel["date"][cut].max()])
+        pd.testing.assert_frame_equal(full[cut], part)
+        own = market_state(panel)        # 시장 지수가 없으면 동일가중 지수
+        self.assertEqual(list(own.columns), ["mkt_risk_off", "mkt_vol_spike"])
 
 
 class TestOverfitting(unittest.TestCase):
@@ -316,6 +387,30 @@ class TestPipelineSmoke(unittest.TestCase):
         self.assertEqual(len(rep.selection), 2)
         self.assertIn("equal_weight", rep.backtest.index)
         self.assertIn("Deflated Sharpe", set(rep.promotion["criterion"]))
+        # 노출도를 맞춘 기준선과 회전율 기준
+        self.assertIn("equal_weight_matched", rep.backtest.index)
+        self.assertAlmostEqual(rep.backtest.loc["equal_weight_matched", "exposure"],
+                               rep.backtest.loc["selected", "exposure"])
+        self.assertTrue({"노출도 맞춘 기준선", "회전율"} <= set(rep.promotion["criterion"]))
+
+    def test_rank_hysteresis_regime_pipeline(self):
+        panel, market = D.make_synthetic(n_days=1300, codes=("A", "B", "C", "D", "E"), seed=9,
+                                         start="2019-01-02", signal=1.0)
+        sectors = pd.DataFrame({"code": list("ABCDE"), "sector": ["x", "x", "y", "y", "z"]})
+        cfg = PipelineConfig(test_years=(2022, 2023), models=("naive", "logit"), seeds=(0,),
+                             horizon=5, rebalance_grid=(5,), label_margin=0.005, hold_gap_q=0.1,
+                             backtest=BacktestConfig(min_hold_days=5, regime_filter=True,
+                                                     max_sector_weight=0.3))
+        rep = run(panel, cfg, market=market, log=lambda *_: None, sectors=sectors)
+        th = rep.thresholds.query("model == 'logit'")
+        self.assertTrue((th["hold_threshold"] <= th["threshold"]).all())
+        self.assertIn("sector_rel_20", rep.feature_names)
+        self.assertIn("최소 보유 5일", rep.text())
+        self.assertGreater(rep.settings["label_cost"], 0.005)
+        top = PipelineConfig(test_years=(2022,), models=("logit",), seeds=(0,), horizon=5,
+                             rebalance_grid=(5,), backtest=BacktestConfig(top_frac=0.4))
+        r2 = run(panel, top, market=market, log=lambda *_: None)
+        self.assertLessEqual(r2.backtest.loc["selected", "exposure"], 1.0)
 
     def test_horizon_and_rebalance_selected_on_val(self):
         panel, market = D.make_synthetic(n_days=1300, codes=("A", "B", "C"), seed=8,

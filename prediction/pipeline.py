@@ -21,7 +21,8 @@ from .backtest import (COST_SCENARIOS, BacktestConfig, CostModel, cost_sensitivi
                        run_backtest, select_threshold)
 from .data import align_events, in_intervals, survivorship_warning
 from .freeze import FrozenModel
-from .features import add_cross_section_features, add_market_features, build_features
+from .features import (add_cross_section_features, add_market_features, add_sector_features,
+                       build_features, market_state)
 from .metrics import (calibration_table, classification_metrics, concentration, deflated_sharpe,
                       market_regimes, monthly_table, pbo_cscv, period_returns, rank_ic,
                       regime_table, regression_metrics, strategy_metrics, vol_metrics)
@@ -29,6 +30,7 @@ from .splits import walk_forward
 from .targets import build_execution, build_targets, purge_length
 
 EXEC_COLS = ["can_buy", "can_sell", "adv", "investable"]
+REGIME_COLS = ["mkt_risk_off", "mkt_vol_spike"]   # 백테스트 시장 국면 필터용 (t일 종가 기준)
 FROZEN_FILE = "frozen_model.json"   # paper_trade.py 가 읽는 고정 모델
 
 
@@ -41,6 +43,8 @@ class PipelineConfig:
     models: tuple = ("naive", "momentum", "reversal", "logit", "lgbm", "gru")
     seeds: tuple = (0, 1, 2)
     label_cost: float = None          # None → 왕복 거래비용
+    label_margin: float = 0.0         # 라벨 기준에 더할 안전 마진 (예: 0.005 = 비용 + 0.5%)
+    hold_gap_q: float = 0.0           # 보유 유지 기준 = 매수 기준 분위수 - hold_gap_q (예: 0.1)
     execution: str = "open"           # "open" = 다음날 시가 체결, "close" = 같은 봉 종가 체결(비교용)
     horizon: int = 5                  # 예측 기간(거래일): 다음 horizon 일 보유 수익의 상승 여부를 맞힌다
     rebalance_grid: tuple = (1, 5, 10)  # 리밸런싱 주기 후보 — fold 마다 val 로 고른다
@@ -50,20 +54,28 @@ class PipelineConfig:
 
 
 def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="open",
-                  universe=None, suspensions=None, horizon=1):
+                  universe=None, suspensions=None, horizon=1, sectors=None):
     feats = build_features(panel)
     if market is not None:
         feats = add_market_features(panel, feats, market)
     if panel["code"].nunique() >= 3:
         feats = add_cross_section_features(panel, feats)
+    if sectors is not None:
+        feats = add_sector_features(panel, feats, sectors)
     if events is not None:
         feats = pd.concat([feats, align_events(panel, events)], axis=1)
     tg = build_targets(panel, label_cost, execution, horizon)
     ex = build_execution(panel, execution, halted=in_intervals(panel, suspensions))
     ex["investable"] = in_intervals(panel, universe) if universe is not None else True
+    ex = pd.concat([ex, market_state(panel, market)], axis=1)
+    cols = EXEC_COLS + REGIME_COLS
+    if sectors is not None:
+        ex["sector"] = panel["code"].astype(str).map(
+            sectors.set_index("code")["sector"].astype(str)).fillna("기타")
+        cols = cols + ["sector"]
     feats = feats.replace([np.inf, -np.inf], np.nan)
     keep = feats.notna().all(axis=1).to_numpy()
-    meta = pd.concat([panel.loc[keep, ["date", "code"]], ex.loc[keep, EXEC_COLS]], axis=1)
+    meta = pd.concat([panel.loc[keep, ["date", "code"]], ex.loc[keep, cols]], axis=1)
     meta = meta.reset_index(drop=True)
     tg = tg.loc[keep].reset_index(drop=True)
     ds = M.Dataset(
@@ -91,9 +103,11 @@ def _fit_predict(cls, ds, fold, seeds):
     return np.mean(vals, axis=0), np.mean(tests, axis=0), seed_aucs, fitted
 
 
-def _signal_frame(meta, idx, score, ds, vol_hat):
-    f = meta.iloc[idx][["date", "code"] + EXEC_COLS].reset_index(drop=True)
+def _signal_frame(meta, idx, score, ds, vol_hat, hold_score=None):
+    f = meta.iloc[idx].reset_index(drop=True)
     f["score"] = score
+    if hold_score is not None:
+        f["hold_score"] = hold_score
     f["fwd_ret_1"] = ds.y_hold[idx]
     f["vol_hat"] = vol_hat
     return f
@@ -108,13 +122,14 @@ def _market_daily(market, dates, execution):
     return r.reindex(pd.DatetimeIndex(dates)).fillna(0.0)
 
 
-def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=None, log=print):
+def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=None, log=print,
+        sectors=None):
     cfg = cfg or PipelineConfig()
     c = cfg.backtest.cost
-    label_cost = cfg.label_cost if cfg.label_cost is not None \
-        else 2 * (c.fee + c.slippage) + c.tax
+    label_cost = (cfg.label_cost if cfg.label_cost is not None
+                  else 2 * (c.fee + c.slippage) + c.tax) + cfg.label_margin
     ds, meta = build_dataset(panel, market, events, label_cost, cfg.execution, universe,
-                             suspensions, cfg.horizon)
+                             suspensions, cfg.horizon, sectors)
     folds = walk_forward(ds.date, cfg.test_years, cfg.first_train_year, cfg.mode,
                          cfg.train_window, purge=purge_length(cfg.horizon, cfg.execution))
     if not folds:
@@ -216,7 +231,7 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         for fold, pv, pt, vh_val, vh_test in items:
             val_sig = _signal_frame(meta, fold.val_idx, pv, ds, vh_val)
             if np.ptp(pv) < 1e-12:      # 상수 예측(naive) → 항상 보유 = buy & hold
-                th = -np.inf
+                th = hth = -np.inf
                 rb, val_sharpe = None, -np.inf
                 for r in cfg.rebalance_grid:   # 항상 보유도 비중 조정 주기는 val 로 고른다
                     sh = run_backtest(val_sig.assign(score=1.0),
@@ -225,11 +240,14 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
                         rb, val_sharpe = r, sh
             else:
                 grid = [float(np.quantile(pv, q)) for q in cfg.quantile_grid]
-                th, rb, val_sharpe = select_threshold(val_sig, cfg.backtest, grid,
-                                                      rebalance_grid=cfg.rebalance_grid)
+                hgrid = [float(np.quantile(pv, max(q - cfg.hold_gap_q, 0.0)))
+                         for q in cfg.quantile_grid]
+                th, hth, rb, val_sharpe = select_threshold(val_sig, cfg.backtest, grid,
+                                                           rebalance_grid=cfg.rebalance_grid,
+                                                           hold_grid=hgrid)
             thresholds.append({"fold": fold.name, "model": name, "threshold": th,
-                               "rebalance": rb, "val_sharpe": val_sharpe})
-            ts = _signal_frame(meta, fold.test_idx, pt - th, ds, vh_test)
+                               "hold_threshold": hth, "rebalance": rb, "val_sharpe": val_sharpe})
+            ts = _signal_frame(meta, fold.test_idx, pt - th, ds, vh_test, pt - hth)
             ts["rebalance"] = rb
             parts.append(ts)
             by_fold.setdefault(fold.name, {})[name] = (val_sharpe, ts)
@@ -257,13 +275,19 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
     mkt_daily = _market_daily(market, dates, cfg.execution)
 
     # 기준선 행: 현금, 동일가중 보유, 시장 ETF 보유 (모두 비용 미반영)
-    base = {"cash": pd.Series(0.0, index=dates), "equal_weight": bench_daily}
+    # *_matched = 전략의 평균 투자 비중만큼만 보유하고 나머지는 현금 (노출도를 맞춘 비교)
+    expo = float(bt["selected"].get("exposure", 1.0))
+    base = {"cash": pd.Series(0.0, index=dates), "equal_weight": bench_daily,
+            "equal_weight_matched": expo * bench_daily}
     if mkt_daily is not None:
         base["market"] = mkt_daily
+        base["market_matched"] = expo * mkt_daily
     for name, r in base.items():
         bt[name] = strategy_metrics(r)
+        e = 0.0 if name == "cash" else (expo if name.endswith("_matched") else 1.0)
+        bt[name]["exposure"] = e
         bt_daily[name] = pd.DataFrame({"gross": r, "cost": 0.0, "net": r, "turnover": 0.0,
-                                       "exposure": 0.0 if name == "cash" else 1.0})
+                                       "exposure": e})
     for n in bt:
         if n not in ("cash", "equal_weight"):
             bt[n]["excess_cagr"] = bt[n]["cagr"] - benchmark["cagr"]
@@ -299,7 +323,7 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         monthly=monthly_table(sel_net), regimes=reg_tab, concentration=conc, dsr=dsr, pbo=pbo,
         warnings=warnings, execution=cfg.execution, universe_given=universe is not None,
         horizon=cfg.horizon, rebalance_grid=tuple(cfg.rebalance_grid),
-        no_trade_band=cfg.backtest.no_trade_band)
+        no_trade_band=cfg.backtest.no_trade_band, settings=_settings(cfg, label_cost))
     rep.promotion = promotion_checklist(rep)
     try:
         rep.frozen = _freeze(folds[-1], selection[-1], thresholds, fitted, learned, test_sigs,
@@ -308,6 +332,18 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         rep.frozen = None
         log(f"경고: 고정 모델을 만들지 못했습니다 ({e})")
     return rep
+
+
+def _settings(cfg, label_cost):
+    """보고서·실험 기록에 남길 매매 규칙"""
+    b = cfg.backtest
+    return {"horizon": cfg.horizon, "rebalance_grid": " ".join(map(str, cfg.rebalance_grid)),
+            "label_cost": round(label_cost, 5), "label_margin": cfg.label_margin,
+            "hold_gap_q": cfg.hold_gap_q, "no_trade_band": b.no_trade_band,
+            "min_hold_days": b.min_hold_days, "top_frac": b.top_frac, "hold_gap": b.hold_gap,
+            "max_positions": b.max_positions, "max_weight": b.max_weight, "max_gross": b.max_gross,
+            "regime_filter": b.regime_filter, "regime_scale": b.regime_scale,
+            "max_sector_weight": b.max_sector_weight}
 
 
 def _freeze(fold, sel, thresholds, fitted, learned, test_sigs, ds, cfg, label_cost):
@@ -359,6 +395,15 @@ def promotion_checklist(rep):
         s["total_return"] > 0)
     add("기준선 대비", f"Sharpe {s['sharpe']:.2f} / 동일가중 {ew['sharpe']:.2f}",
         "동일가중 보유보다 Sharpe 높음", s["sharpe"] > ew["sharpe"])
+    matched = [n for n in ("equal_weight_matched", "market_matched") if n in bt.index]
+    if matched:
+        best = max(matched, key=lambda n: bt.loc[n, "cagr"])
+        add("노출도 맞춘 기준선", f"CAGR {s['cagr']:+.2%} / {best} {bt.loc[best, 'cagr']:+.2%} "
+            f"(평균 비중 {s.get('exposure', float('nan')):.0%})",
+            "같은 평균 비중의 동일가중·시장 보유보다 CAGR 높음",
+            all(s["cagr"] > bt.loc[n, "cagr"] for n in matched))
+    if "turnover_ann" in s:
+        add("회전율", f"연 {s['turnover_ann']:.1f}배", "≤ 5배", s["turnover_ann"] <= 5)
     for k in (1.5, 2):
         if k in sens.index:
             v = sens.loc[k, "cagr"]
@@ -431,6 +476,7 @@ class Report:
     rebalance_grid: tuple = (1,)
     no_trade_band: float = 0.0
     frozen: FrozenModel = None
+    settings: dict = field(default_factory=dict)
 
     def calibration(self, model):
         p = self.predictions.dropna(subset=["fwd_dir"])
@@ -446,6 +492,9 @@ class Report:
         L.append(f"예측 기간: 다음 {self.horizon}일 보유 수익 / 리밸런싱 주기 후보: "
                  f"{', '.join(f'{r}일' for r in self.rebalance_grid)} (val 로 선택) / "
                  f"무거래 구간: {self.no_trade_band * 100:.1f}%p")
+        st = self.settings or {}
+        if st:
+            L.append("매매 규칙: " + _settings_text(st))
         for w in self.warnings:
             L.append(f"경고: {w}")
 
@@ -495,7 +544,9 @@ class Report:
         L.append("selected = fold 마다 val 로 고른 모델의 test 성과 (이 행만 '검증된' 성과다).\n"
                  "나머지 모델 행은 참고용이다. 그중 가장 좋은 것을 고르면 test 로 선택한 셈이 된다.\n"
                  "cash = 현금, equal_weight = 투자 가능 종목 동일가중 보유, market = 시장 ETF 보유 "
-                 "(셋 다 비용 미반영). max_dd_days = 가장 긴 손실 기간(거래일).")
+                 "(셋 다 비용 미반영). max_dd_days = 가장 긴 손실 기간(거래일).\n"
+                 "*_matched = selected 의 평균 투자 비중만큼만 보유하고 나머지는 현금. "
+                 "Sharpe 는 비중을 줄여도 같으므로 CAGR·MDD 를 이 행과 비교한다.")
 
         L.append("\n── 거래비용 시나리오: selected ──")
         L.append(self.cost_sensitivity.to_string(index=False, float_format=fmt))
@@ -567,9 +618,16 @@ class Report:
                              "execution": self.execution, "horizon": self.horizon,
                              "rebalance_grid": " ".join(map(str, self.rebalance_grid)),
                              "no_trade_band": self.no_trade_band, "sharpe": s["sharpe"],
-                             "cagr": s["cagr"], "dsr": (self.dsr or {}).get("dsr")}])
+                             "cagr": s["cagr"], "dsr": (self.dsr or {}).get("dsr"),
+                             **{k: v for k, v in (self.settings or {}).items()
+                                if k not in ("horizon", "rebalance_grid", "no_trade_band")}}])
         f = out / "trials.csv"
-        row.to_csv(f, mode="a", header=not f.exists(), index=False)
+        if f.exists():      # 열이 늘어난 경우에도 기록이 깨지지 않게 다시 쓴다
+            try:
+                row = pd.concat([pd.read_csv(f), row], ignore_index=True)
+            except Exception:  # noqa: BLE001
+                pass
+        row.to_csv(f, index=False)
 
 
 def count_trials(out_dir):
@@ -580,3 +638,23 @@ def count_trials(out_dir):
         return len(pd.read_csv(f))
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _settings_text(st):
+    parts = [f"라벨 기준 > {st.get('label_cost', 0):.4f}"
+             + (f" (안전 마진 {st['label_margin']:.4f} 포함)" if st.get("label_margin") else "")]
+    if st.get("top_frac"):
+        parts.append(f"순위 선택 상위 {st['top_frac']:.0%}"
+                     + (f" (보유 유지 +{st['hold_gap']:.0%})" if st.get("hold_gap") else ""))
+    elif st.get("hold_gap_q"):
+        parts.append(f"보유 유지 기준 = 매수 분위수 - {st['hold_gap_q']:.2f}")
+    if st.get("min_hold_days"):
+        parts.append(f"최소 보유 {st['min_hold_days']}일")
+    if st.get("max_positions"):
+        parts.append(f"최대 {st['max_positions']}종목")
+    parts.append(f"종목 상한 {st.get('max_weight', 0):.0%}, 총 비중 상한 {st.get('max_gross', 1):.0%}")
+    if st.get("regime_filter"):
+        parts.append(f"시장 국면 필터 (20일선 아래 비중 x{st['regime_scale']:g}, 변동성 급등일 신규 매수 중단)")
+    if st.get("max_sector_weight"):
+        parts.append(f"업종 상한 {st['max_sector_weight']:.0%}")
+    return ", ".join(parts)

@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 OHLCV = ["open", "high", "low", "close", "volume"]
-NON_PRICE_FILES = {"names.csv", "universe.csv", "suspensions.csv"}
+NON_PRICE_FILES = {"names.csv", "universe.csv", "suspensions.csv", "sectors.csv"}
 
 
 def _normalize(df, code):
@@ -212,3 +212,15 @@ def survivorship_warning(panel, universe=None):
         return ("모든 종목이 마지막 날까지 상장돼 있습니다. 상장폐지 종목과 당시 유니버스가 빠졌다면 "
                 "생존편향으로 성과가 부풀려집니다 (--universe 로 유니버스 파일 지정 권장).")
     return None
+
+
+def load_sectors(path_or_df):
+    """업종 분류. 열: code, sector (예: 005930, 반도체). 없는 종목은 '기타'로 본다."""
+    df = path_or_df if isinstance(path_or_df, pd.DataFrame) else \
+        pd.read_csv(path_or_df, dtype={"code": str}, encoding="utf-8-sig")
+    df = df.rename(columns=str.lower)
+    if not {"code", "sector"} <= set(df.columns):
+        raise ValueError("업종 CSV 에는 code, sector 열이 필요합니다.")
+    df["code"] = df["code"].astype(str).str.strip()
+    df["sector"] = df["sector"].astype(str).str.strip()
+    return df[["code", "sector"]].drop_duplicates("code")
