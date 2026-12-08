@@ -19,13 +19,14 @@
 universe.csv    : code, listed_from, listed_to, universe_start, universe_end (빈칸 = 제한 없음)
 suspensions.csv : code, suspended_from, suspended_to
 같은 --out 폴더에서 돌린 횟수를 trials.csv 에 기록하고, Deflated Sharpe 에 반영한다.
+마지막 fold 에서 val 로 고른 모델·임계값은 <out>/frozen_model.json 으로 저장한다 (paper_trade.py 용).
 """
 import argparse
 import sys
 
 from prediction import data as D
 from prediction.backtest import BacktestConfig, CostModel
-from prediction.pipeline import PipelineConfig, count_trials, run
+from prediction.pipeline import FROZEN_FILE, PipelineConfig, count_trials, run
 
 
 def main(argv=None):
@@ -96,6 +97,8 @@ def main(argv=None):
     print(report.text())
     out = report.save(a.out)
     print(f"\n결과 저장: {out}")
+    if report.frozen is not None:
+        print(f"고정 모델 저장: {out / FROZEN_FILE}  (paper_trade.py signal --bundle 에 지정)")
 
 
 if __name__ == "__main__":
