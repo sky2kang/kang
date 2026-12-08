@@ -16,6 +16,7 @@ __pycache__/
 # GUI 런타임 생성 설정 (사용자별 로컬 상태)
 config/gui_settings.json
 config/watchlist.json
+config/prediction_gui.json
 
 # 로그 / 데이터
 logs/

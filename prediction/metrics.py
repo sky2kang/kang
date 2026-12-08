@@ -57,9 +57,10 @@ def rank_ic(score, fwd_ret, dates):
     df = pd.DataFrame({"s": score, "r": fwd_ret, "d": dates}).dropna()
     counts = df.groupby("d").size()
     if counts.median() >= 3:
-        ics = df.groupby("d").apply(
-            lambda g: np.corrcoef(_rank(g["s"]), _rank(g["r"]))[0, 1]
-            if g["s"].nunique() > 1 else np.nan, include_groups=False).dropna()
+        # groupby.apply 대신 반복문: pandas 2.0(32비트 키움 환경)~2.2+ 모두 동작
+        ics = pd.Series([np.corrcoef(_rank(g["s"]), _rank(g["r"]))[0, 1]
+                         for _, g in df.groupby("d")
+                         if g["s"].nunique() > 1 and g["r"].nunique() > 1]).dropna()
         if len(ics) > 1:
             return {"ic_mean": float(ics.mean()),
                     "ic_t": float(ics.mean() / (ics.std(ddof=1) + 1e-12) * np.sqrt(len(ics))),

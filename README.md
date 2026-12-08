@@ -104,7 +104,7 @@ python main.py --simul false
 수익률·승률·최대낙폭(MDD)을 비교하고 추천 전략을 알려줍니다.
 
 ### 수익률·변동성 예측 연구 (64비트)
-`python run_prediction.py --demo` — 가격 대신 다음날 수익률·상승확률·5일 변동성을 예측하고,
+`prediction_gui.bat` (GUI) 또는 `python run_prediction.py --demo` — 가격 대신 다음날 수익률·상승확률·5일 변동성을 예측하고,
 Naive·로지스틱·LightGBM·GRU 를 연 단위 walk-forward 와 거래비용 차감 백테스트로 비교합니다.
 사용법과 결과 해석은 [docs/예측모델_연구파이프라인.md](docs/예측모델_연구파이프라인.md) 를 보세요.
 
@@ -184,6 +184,7 @@ kang/
 ├── run_backtest.py          # 전략 백테스트 실행
 ├── export_ohlcv.py          # 키움 일봉 → CSV (예측 연구용 데이터 수집)
 ├── run_prediction.py        # 수익률·변동성 예측 walk-forward 검증 (64비트)
+├── prediction_gui.py/.bat   # 예측 연구 GUI (데이터 받기·분석·결과 보기)
 ├── requirements-research.txt # 예측 연구용 패키지 (64비트)
 ├── setup_wizard.py          # 설정 마법사 (.env 자동생성)
 ├── setup.bat                # 초기 설치 (더블클릭)
@@ -216,7 +217,8 @@ kang/
 │   └── test_prediction.py   # 누수·비용 계산 검증 (python -m unittest)
 │
 ├── gui/
-│   └── dashboard.py         # PyQt5 GUI 대시보드
+│   ├── dashboard.py         # PyQt5 GUI 대시보드
+│   └── prediction_window.py # 예측 연구 GUI 창
 │
 ├── utils/
 │   ├── logger.py            # 로테이팅 파일 로거

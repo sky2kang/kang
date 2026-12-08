@@ -1,0 +1,1044 @@
+"""
+수익률·변동성 예측 연구 GUI
+
+탭 구성
+  1. 데이터  — 키움 일봉 내려받기 (export_ohlcv.py 를 32비트 Python 으로 실행)
+  2. 분석    — walk-forward 예측·백테스트 (run_prediction.py 를 64비트 Python 으로 실행)
+  3. 결과    — 백테스트 요약, 누적수익 차트, 비용 민감도, 전체 리포트
+
+키움 OpenAPI 는 32비트 전용이고 LightGBM·PyTorch 는 64비트에만 설치돼 있어서,
+두 작업은 각각 맞는 Python 으로 별도 프로세스(QProcess)를 띄워 실행한다.
+GUI 자체는 키움 모듈을 import 하지 않으므로 어느 Python 에서 띄워도 된다(PyQt5 필요).
+
+실행: python prediction_gui.py   (또는 prediction_gui.bat)
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+from PyQt5.QtCore import QDate, QProcess, QProcessEnvironment, Qt, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QFont
+from PyQt5.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QWidget,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+SETTINGS_PATH = ROOT / "config" / "prediction_gui.json"
+
+# config/settings.py 기본 관심종목과 같다
+DEFAULT_CODES = ["005930", "000660", "035420", "051910",
+                 "006400", "035720", "207940", "005490"]
+MODELS = [("naive", "Naive (항상 보유)"), ("momentum", "모멘텀"),
+          ("logit", "로지스틱"), ("lgbm", "LightGBM"), ("gru", "GRU")]
+MODEL_DEPS = {"lgbm": "lightgbm", "gru": "torch"}
+
+# ── 다크 테마 (gui/main_window.py 와 같은 팔레트) ──────────────────────────
+C_BG, C_PANEL, C_PANEL2 = "#0d1117", "#161b22", "#1c2128"
+C_BORDER, C_TEXT, C_DIM = "#30363d", "#e6edf3", "#8b949e"
+C_ACCENT, C_GREEN, C_RED, C_YELLOW = "#58a6ff", "#3fb950", "#f85149", "#d29922"
+
+QSS = f"""
+QMainWindow, QWidget {{ background:{C_BG}; color:{C_TEXT}; font-size:12px; }}
+QGroupBox {{ border:1px solid {C_BORDER}; border-radius:4px; margin-top:10px;
+            padding-top:8px; font-weight:bold; }}
+QGroupBox::title {{ subcontrol-origin:margin; left:8px; padding:0 4px; }}
+QTabWidget::pane {{ border:1px solid {C_BORDER}; background:{C_PANEL}; }}
+QTabBar::tab {{ background:{C_PANEL2}; color:{C_DIM}; padding:7px 16px;
+               border:1px solid {C_BORDER}; border-bottom:none; }}
+QTabBar::tab:selected {{ background:{C_PANEL}; color:{C_TEXT};
+                        border-bottom:2px solid {C_ACCENT}; }}
+QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateEdit {{
+    background:{C_PANEL2}; color:{C_TEXT}; border:1px solid {C_BORDER};
+    border-radius:3px; padding:3px 6px; }}
+QPushButton {{ background:{C_PANEL2}; color:{C_TEXT}; border:1px solid {C_BORDER};
+              border-radius:4px; padding:6px 14px; }}
+QPushButton:hover {{ border-color:{C_ACCENT}; }}
+QPushButton:disabled {{ color:{C_DIM}; background:{C_PANEL}; }}
+QPushButton#primary {{ background:#1f6feb; border:none; font-weight:bold; color:white; }}
+QPushButton#primary:hover {{ background:#388bfd; }}
+QPushButton#primary:disabled {{ background:#1c2d4a; color:{C_DIM}; }}
+QTableWidget {{ background:{C_PANEL}; gridline-color:{C_BORDER};
+               border:1px solid {C_BORDER}; }}
+QHeaderView::section {{ background:#21262d; color:{C_DIM}; border:none;
+                       border-right:1px solid {C_BORDER}; padding:4px 6px; }}
+QProgressBar {{ background:{C_PANEL2}; border:1px solid {C_BORDER}; border-radius:3px;
+               text-align:center; height:16px; }}
+QProgressBar::chunk {{ background:{C_ACCENT}; }}
+QCheckBox {{ spacing:6px; }}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Python 인터프리터 탐색
+# ---------------------------------------------------------------------------
+_PROBE = (
+    "import importlib.util as u, json, struct, sys;"
+    "print(json.dumps({'bits': struct.calcsize('P') * 8, 'version': sys.version.split()[0],"
+    "'mods': {m: u.find_spec(m) is not None for m in "
+    "('pandas', 'numpy', 'PyQt5', 'lightgbm', 'torch')}}))"
+)
+
+
+def probe_python(path):
+    """인터프리터의 비트 수와 설치 모듈을 확인한다. 실행 불가면 None."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        out = subprocess.run([path, "-c", _PROBE], capture_output=True, text=True,
+                             timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.loads(out.stdout.strip().splitlines()[-1])
+    except Exception:
+        return None
+
+
+def candidate_pythons():
+    cands = [sys.executable]
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python")
+    cands += sorted(glob.glob(os.path.join(base, "Python3*", "python.exe")), reverse=True)
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        exe = os.path.join(p, "python.exe")
+        if os.path.isfile(exe) and "WindowsApps" not in exe:
+            cands.append(exe)
+    seen, out = set(), []
+    for c in cands:
+        key = os.path.normcase(os.path.abspath(c))
+        if key not in seen:
+            seen.add(key)
+            out.append(c)
+    return out
+
+
+def find_python(bits, need=()):
+    """조건에 맞는 첫 인터프리터 경로. 못 찾으면 ''."""
+    for c in candidate_pythons():
+        info = probe_python(c)
+        if info and info["bits"] == bits and all(info["mods"].get(m) for m in need):
+            return c
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 공용 위젯
+# ---------------------------------------------------------------------------
+def mono_font(size=9):
+    """고정폭 + 한글 대체 글꼴 (Consolas 에는 한글이 없다)"""
+    f = QFont("Consolas", size)
+    if hasattr(f, "setFamilies"):
+        f.setFamilies(["D2Coding", "Consolas", "Malgun Gothic"])
+    return f
+
+
+def _num_item(text, align=Qt.AlignRight | Qt.AlignVCenter, color=None, bold=False):
+    it = QTableWidgetItem(text)
+    it.setTextAlignment(align)
+    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+    if color:
+        it.setForeground(QColor(color))
+    if bold:
+        f = it.font()
+        f.setBold(True)
+        it.setFont(f)
+    return it
+
+
+def _make_table(headers):
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().setVisible(False)
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    t.setEditTriggers(QTableWidget.NoEditTriggers)
+    t.setSelectionBehavior(QTableWidget.SelectRows)
+    return t
+
+
+class PathEdit(QWidget):
+    """경로 입력 + 찾아보기 버튼"""
+
+    def __init__(self, text="", mode="dir", filt="", parent=None):
+        super().__init__(parent)
+        self.mode, self.filt = mode, filt
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.edit = QLineEdit(text)
+        btn = QPushButton("찾기")
+        btn.setToolTip("찾아보기")
+        btn.setFixedWidth(46)
+        btn.clicked.connect(self._browse)
+        lay.addWidget(self.edit)
+        lay.addWidget(btn)
+
+    def _browse(self):
+        start = str(ROOT / self.text()) if self.text() and not os.path.isabs(self.text()) \
+            else (self.text() or str(ROOT))
+        if self.mode == "dir":
+            p = QFileDialog.getExistingDirectory(self, "폴더 선택", start)
+        else:
+            p, _ = QFileDialog.getOpenFileName(self, "파일 선택", start, self.filt)
+        if p:
+            try:
+                p = os.path.relpath(p, ROOT) if self.mode != "exe" else p
+            except ValueError:
+                pass
+            self.edit.setText(p.replace("\\", "/") if self.mode != "exe" else p)
+
+    def text(self):
+        return self.edit.text().strip()
+
+    def setText(self, t):
+        self.edit.setText(t)
+
+
+class ProcessRunner(QWidget):
+    """QProcess 실행 + 로그 표시. line_cb 로 출력 줄을 넘겨준다."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.proc = None
+        self.line_cb = None
+        self.done_cb = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(mono_font())
+        self.log.setMaximumBlockCount(5000)
+        lay.addWidget(self.progress)
+        lay.addWidget(self.log)
+        self._buf = ""
+
+    def running(self):
+        return self.proc is not None and self.proc.state() != QProcess.NotRunning
+
+    def start(self, python, args, line_cb=None, done_cb=None):
+        self.line_cb, self.done_cb = line_cb, done_cb
+        self.log.clear()
+        self._buf = ""
+        self.append(f"$ {os.path.basename(python)} {' '.join(args)}")
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(str(ROOT))
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert("PYTHONUNBUFFERED", "1")
+        self.proc.setProcessEnvironment(env)
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(self._read)
+        self.proc.finished.connect(self._finished)
+        self.proc.errorOccurred.connect(self._error)
+        self.progress.setRange(0, 0)   # 진행 중 표시 (값을 모를 때)
+        self.proc.start(python, ["-u"] + args)
+
+    def stop(self):
+        if self.running():
+            self.proc.kill()
+            self.append("[중지됨]")
+
+    def append(self, text):
+        self.log.appendPlainText(text)
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def set_progress(self, value, total):
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(value)
+
+    def _read(self):
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._buf += data.replace("\r\n", "\n")
+        *lines, self._buf = self._buf.split("\n")
+        for ln in lines:
+            self.append(ln)
+            if self.line_cb:
+                self.line_cb(ln)
+
+    def _finished(self, code, status):
+        if self._buf:
+            self.append(self._buf)
+            if self.line_cb:
+                self.line_cb(self._buf)
+            self._buf = ""
+        ok = status == QProcess.NormalExit and code == 0
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1 if ok else 0)
+        self.append(f"\n[종료] 코드 {code} — {'성공' if ok else '실패'}")
+        if self.done_cb:
+            self.done_cb(ok)
+
+    def _error(self, err):
+        if err == QProcess.FailedToStart:
+            self.append("[오류] Python 을 실행할 수 없습니다. 경로를 확인하세요.")
+            self.progress.setRange(0, 1)
+            if self.done_cb:
+                self.done_cb(False)
+
+
+# ---------------------------------------------------------------------------
+# 1. 데이터 탭
+# ---------------------------------------------------------------------------
+class DataTab(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        root = QHBoxLayout(self)
+
+        left = QVBoxLayout()
+        box = QGroupBox("내려받을 종목")
+        form = QFormLayout(box)
+        self.codes = QPlainTextEdit("\n".join(DEFAULT_CODES))
+        self.codes.setPlaceholderText("종목코드를 한 줄에 하나씩 (쉼표·공백 구분도 가능)")
+        self.codes.setMaximumHeight(170)
+        form.addRow("종목코드", self.codes)
+        self.market = QLineEdit("069500")
+        self.market.setToolTip("시장 기준 feature 용. 비우면 받지 않는다 (069500 = KODEX 200)")
+        form.addRow("시장 기준", self.market)
+        self.start = QDateEdit(QDate(2015, 1, 1))
+        self.start.setCalendarPopup(True)
+        self.start.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("시작일", self.start)
+        self.out_dir = PathEdit("data/ohlcv")
+        form.addRow("종목 저장 폴더", self.out_dir)
+        self.market_dir = PathEdit("data/market")
+        form.addRow("시장 저장 폴더", self.market_dir)
+        left.addWidget(box)
+
+        pybox = QGroupBox("키움용 32비트 Python")
+        pl = QVBoxLayout(pybox)
+        self.py32 = PathEdit("", mode="exe", filt="python.exe (python.exe)")
+        self.py32_status = QLabel("")
+        self.py32_status.setWordWrap(True)
+        self.py32.edit.editingFinished.connect(self.check_python)
+        pl.addWidget(self.py32)
+        pl.addWidget(self.py32_status)
+        left.addWidget(pybox)
+
+        btns = QHBoxLayout()
+        self.btn_run = QPushButton("키움 로그인 후 데이터 받기")
+        self.btn_run.setObjectName("primary")
+        self.btn_run.clicked.connect(self.run)
+        self.btn_stop = QPushButton("중지")
+        self.btn_stop.clicked.connect(lambda: self.runner.stop())
+        self.btn_stop.setEnabled(False)
+        btns.addWidget(self.btn_run, 3)
+        btns.addWidget(self.btn_stop, 1)
+        left.addLayout(btns)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet(f"color:{C_YELLOW};")
+        left.addWidget(self.hint)
+        left.addStretch()
+
+        right = QVBoxLayout()
+        files_box = QGroupBox("받아 둔 데이터")
+        fl = QVBoxLayout(files_box)
+        self.files = _make_table(["구분", "종목코드", "일수", "시작", "끝"])
+        fl.addWidget(self.files)
+        rb = QHBoxLayout()
+        b = QPushButton("새로고침")
+        b.clicked.connect(self.refresh_files)
+        rb.addStretch()
+        rb.addWidget(b)
+        fl.addLayout(rb)
+        right.addWidget(files_box, 1)
+        log_box = QGroupBox("진행 로그")
+        ll = QVBoxLayout(log_box)
+        self.runner = ProcessRunner()
+        ll.addWidget(self.runner)
+        right.addWidget(log_box, 1)
+
+        lw = QWidget()
+        lw.setLayout(left)
+        lw.setMaximumWidth(430)
+        rw = QWidget()
+        rw.setLayout(right)
+        root.addWidget(lw)
+        root.addWidget(rw, 1)
+
+    def code_list(self):
+        return [c for c in re.split(r"[\s,;]+", self.codes.toPlainText()) if c]
+
+    def check_python(self):
+        info = probe_python(self.py32.text())
+        if not info:
+            self.py32_status.setText("실행할 수 없는 경로입니다.")
+            self.py32_status.setStyleSheet(f"color:{C_RED};")
+            return False
+        ok = info["bits"] == 32 and info["mods"]["PyQt5"] and info["mods"]["pandas"]
+        msg = f"Python {info['version']} · {info['bits']}비트 · PyQt5 {'O' if info['mods']['PyQt5'] else 'X'}"
+        if info["bits"] != 32:
+            msg += " — 키움 OpenAPI 는 32비트 Python 이 필요합니다"
+        self.py32_status.setText(msg)
+        self.py32_status.setStyleSheet(f"color:{C_GREEN if ok else C_RED};")
+        return ok
+
+    def run(self):
+        codes = self.code_list()
+        mcode = self.market.text().strip()
+        if not codes and not mcode:
+            QMessageBox.warning(self, "확인", "종목코드를 하나 이상 입력하세요.")
+            return
+        if not self.check_python():
+            QMessageBox.warning(self, "확인", "키움용 32비트 Python 경로를 확인하세요.")
+            return
+        args = ["export_ohlcv.py", *codes, "--start", self.start.date().toString("yyyyMMdd"),
+                "--out", self.out_dir.text()]
+        if mcode:
+            args += ["--market", mcode, "--market-out", self.market_dir.text()]
+        self.total = len(codes) + (1 if mcode else 0)
+        self.hint.setText("키움 로그인 창이 뜨면 직접 로그인하세요. "
+                          "(비밀번호·인증서는 프로그램이 입력하지 않습니다)")
+        self.hint.setStyleSheet(f"color:{C_YELLOW};")
+        self.btn_run.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.win.save_settings()
+        self.runner.start(self.py32.text(), args, self._on_line, self._on_done)
+
+    def _on_line(self, ln):
+        m = re.match(r"\[(\d+)/(\d+)\]", ln)
+        if m:
+            self.runner.set_progress(int(m.group(1)), int(m.group(2)))
+        if "로그인 성공" in ln:
+            self.hint.setText("로그인 성공 — 데이터를 받는 중입니다.")
+            self.hint.setStyleSheet(f"color:{C_GREEN};")
+        if "errCode=-100" in ln:
+            self.hint.setText(
+                "로그인 실패 (errCode=-100, 사용자 정보 교환 실패).\n"
+                "· 로그인 창을 닫았거나 입력 시간이 지났는지\n"
+                "· 버전 업데이트가 중간에 멈췄는지 (영웅문/키움 로그인 프로그램으로 한 번 로그인)\n"
+                "· 비밀번호·인증서·모의투자 체크가 맞는지 확인 후 다시 시도하세요.")
+            self.hint.setStyleSheet(f"color:{C_RED};")
+
+    def _on_done(self, ok):
+        self.btn_run.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.refresh_files()
+        if ok:
+            self.hint.setText("데이터 받기 완료 — [분석] 탭에서 실행하세요.")
+            self.hint.setStyleSheet(f"color:{C_GREEN};")
+            self.win.analysis_tab.sync_from_data_tab()
+
+    def refresh_files(self):
+        rows = []
+        for kind, d in (("종목", self.out_dir.text()), ("시장", self.market_dir.text())):
+            for f in sorted(glob.glob(str(ROOT / d / "*.csv"))):
+                try:
+                    df = pd.read_csv(f, usecols=["date"], dtype=str)
+                    rows.append((kind, Path(f).stem, len(df), df["date"].min(), df["date"].max()))
+                except Exception as e:  # noqa: BLE001
+                    rows.append((kind, Path(f).stem, 0, "읽기 실패", str(e)[:30]))
+        self.files.setRowCount(len(rows))
+        for i, (k, c, n, s, e) in enumerate(rows):
+            self.files.setItem(i, 0, _num_item(k, Qt.AlignCenter))
+            self.files.setItem(i, 1, _num_item(c, Qt.AlignCenter))
+            self.files.setItem(i, 2, _num_item(f"{n:,}"))
+            self.files.setItem(i, 3, _num_item(str(s), Qt.AlignCenter))
+            self.files.setItem(i, 4, _num_item(str(e), Qt.AlignCenter))
+
+
+# ---------------------------------------------------------------------------
+# 2. 분석 탭
+# ---------------------------------------------------------------------------
+class AnalysisTab(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.py_info = None
+        root = QHBoxLayout(self)
+        left = QVBoxLayout()
+
+        dbox = QGroupBox("입력 데이터")
+        df_ = QFormLayout(dbox)
+        self.data_dir = PathEdit("data/ohlcv")
+        df_.addRow("종목 CSV 폴더", self.data_dir)
+        self.market_csv = PathEdit("data/market/069500.csv", mode="file", filt="CSV (*.csv)")
+        df_.addRow("시장 기준 CSV", self.market_csv)
+        self.events_csv = PathEdit("", mode="file", filt="CSV (*.csv)")
+        self.events_csv.edit.setPlaceholderText("선택: 뉴스·공시 점수 (code,published_at,…)")
+        df_.addRow("뉴스·공시 CSV", self.events_csv)
+        left.addWidget(dbox)
+
+        vbox = QGroupBox("검증 기간 (walk-forward)")
+        vg = QGridLayout(vbox)
+        this_year = datetime.date.today().year
+        self.test_from = QSpinBox()
+        self.test_from.setRange(2005, 2100)
+        self.test_from.setValue(2022)
+        self.test_to = QSpinBox()
+        self.test_to.setRange(2005, 2100)
+        self.test_to.setValue(this_year)
+        self.mode = QComboBox()
+        self.mode.addItems(["expanding", "rolling"])
+        self.train_window = QSpinBox()
+        self.train_window.setRange(2, 20)
+        self.train_window.setValue(6)
+        self.first_train = QSpinBox()
+        self.first_train.setRange(0, 2100)
+        self.first_train.setSpecialValueText("자동 (데이터 시작)")
+        vg.addWidget(QLabel("테스트 연도"), 0, 0)
+        yr = QHBoxLayout()
+        yr.addWidget(self.test_from)
+        yr.addWidget(QLabel("~"))
+        yr.addWidget(self.test_to)
+        vg.addLayout(yr, 0, 1)
+        vg.addWidget(QLabel("학습 방식"), 1, 0)
+        vg.addWidget(self.mode, 1, 1)
+        vg.addWidget(QLabel("rolling 학습 연수"), 2, 0)
+        vg.addWidget(self.train_window, 2, 1)
+        vg.addWidget(QLabel("첫 학습 연도"), 3, 0)
+        vg.addWidget(self.first_train, 3, 1)
+        self.split_hint = QLabel("")
+        self.split_hint.setStyleSheet(f"color:{C_DIM};")
+        self.split_hint.setWordWrap(True)
+        vg.addWidget(self.split_hint, 4, 0, 1, 2)
+        for w in (self.test_from, self.test_to, self.train_window, self.first_train):
+            w.valueChanged.connect(self._update_split_hint)
+        self.mode.currentIndexChanged.connect(self._update_split_hint)
+        left.addWidget(vbox)
+
+        mbox = QGroupBox("모델")
+        ml = QGridLayout(mbox)
+        self.model_checks = {}
+        for i, (key, label) in enumerate(MODELS):
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            self.model_checks[key] = cb
+            ml.addWidget(cb, i // 3, i % 3)
+        self.seeds = QSpinBox()
+        self.seeds.setRange(1, 5)
+        self.seeds.setValue(3)
+        self.seeds.setToolTip("LightGBM·GRU 를 seed 별로 학습해 평균하고 편차를 보고한다")
+        ml.addWidget(QLabel("seed 수"), 2, 0)
+        ml.addWidget(self.seeds, 2, 1)
+        left.addWidget(mbox)
+
+        cbox = QGroupBox("거래비용·포지션")
+        cf = QFormLayout(cbox)
+        self.fee = self._pct_spin(0.015, 0.001)
+        self.tax = self._pct_spin(0.18, 0.01)
+        self.slip = self._pct_spin(0.05, 0.01)
+        cf.addRow("수수료 (매수·매도 각각, %)", self.fee)
+        cf.addRow("거래세 (매도, %)", self.tax)
+        cf.addRow("슬리피지 (각각, %)", self.slip)
+        self.sizing = QComboBox()
+        self.sizing.addItem("변동성 기준", "vol")
+        self.sizing.addItem("동일 비중", "equal")
+        cf.addRow("비중 방식", self.sizing)
+        self.max_weight = self._pct_spin(30, 5, maximum=100)
+        cf.addRow("종목당 최대 비중 (%)", self.max_weight)
+        left.addWidget(cbox)
+        left.addStretch()
+
+        right = QVBoxLayout()
+        pybox = QGroupBox("분석용 Python (64비트 권장)")
+        pl = QVBoxLayout(pybox)
+        self.py64 = PathEdit("", mode="exe", filt="python.exe (python.exe)")
+        self.py64.edit.editingFinished.connect(self.check_python)
+        self.py64_status = QLabel("")
+        self.py64_status.setWordWrap(True)
+        pl.addWidget(self.py64)
+        pl.addWidget(self.py64_status)
+        right.addWidget(pybox)
+
+        obox = QHBoxLayout()
+        obox.addWidget(QLabel("결과 폴더"))
+        self.out_dir = PathEdit("data/prediction")
+        obox.addWidget(self.out_dir, 1)
+        right.addLayout(obox)
+
+        btns = QHBoxLayout()
+        self.btn_run = QPushButton("분석 실행")
+        self.btn_run.setObjectName("primary")
+        self.btn_run.clicked.connect(lambda: self.run(demo=False))
+        self.btn_demo = QPushButton("합성 데이터로 실행 (데모)")
+        self.btn_demo.clicked.connect(lambda: self.run(demo=True))
+        self.btn_stop = QPushButton("중지")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(lambda: self.runner.stop())
+        btns.addWidget(self.btn_run, 2)
+        btns.addWidget(self.btn_demo, 2)
+        btns.addWidget(self.btn_stop, 1)
+        right.addLayout(btns)
+        log_box = QGroupBox("진행 로그")
+        ll = QVBoxLayout(log_box)
+        self.runner = ProcessRunner()
+        ll.addWidget(self.runner)
+        right.addWidget(log_box, 1)
+
+        lw = QWidget()
+        lw.setLayout(left)
+        lw.setMaximumWidth(470)
+        rw = QWidget()
+        rw.setLayout(right)
+        root.addWidget(lw)
+        root.addWidget(rw, 1)
+        self._update_split_hint()
+
+    @staticmethod
+    def _pct_spin(value, step, maximum=5.0):
+        s = QDoubleSpinBox()
+        s.setDecimals(3)
+        s.setRange(0, maximum)
+        s.setSingleStep(step)
+        s.setValue(value)
+        return s
+
+    def _update_split_hint(self):
+        a, b = self.test_from.value(), self.test_to.value()
+        if a > b:
+            self.split_hint.setText("테스트 시작 연도가 끝 연도보다 큽니다.")
+            return
+        ft = self.first_train.value() or None
+        lines = []
+        for ty in (a, b) if b - a >= 1 else (a,):
+            if self.mode.currentText() == "rolling":
+                s = ty - 1 - self.train_window.value()
+                s = max(s, ft) if ft else s
+            else:
+                s = ft or "시작"
+            lines.append(f"Train {s}~{ty - 2} | Val {ty - 1} | Test {ty}")
+        sep = "\n…\n" if b - a > 1 else "\n"
+        self.split_hint.setText(sep.join(lines) + f"\n(총 {b - a + 1}개 구간)")
+
+    def sync_from_data_tab(self):
+        dt = self.win.data_tab
+        self.data_dir.setText(dt.out_dir.text())
+        m = dt.market.text().strip()
+        if m:
+            self.market_csv.setText(f"{dt.market_dir.text()}/{m}.csv")
+
+    def check_python(self):
+        self.py_info = probe_python(self.py64.text())
+        info = self.py_info
+        if not info:
+            self.py64_status.setText("실행할 수 없는 경로입니다.")
+            self.py64_status.setStyleSheet(f"color:{C_RED};")
+            return False
+        m = info["mods"]
+        ok = m["pandas"] and m["numpy"]
+        mark = lambda k: "O" if m.get(k) else "X"  # noqa: E731
+        msg = (f"Python {info['version']} · {info['bits']}비트 · "
+               f"LightGBM {mark('lightgbm')} · PyTorch {mark('torch')}")
+        missing = [label for key, label in MODELS
+                   if key in MODEL_DEPS and not m.get(MODEL_DEPS[key])]
+        if missing:
+            msg += f"\n미설치 모델은 건너뜀: {', '.join(missing)}"
+        if not ok:
+            msg += "\npandas/numpy 가 없어 분석할 수 없습니다."
+        self.py64_status.setText(msg)
+        self.py64_status.setStyleSheet(f"color:{C_GREEN if ok and not missing else (C_YELLOW if ok else C_RED)};")
+        return ok
+
+    def _common_args(self):
+        models = [k for k, cb in self.model_checks.items() if cb.isChecked()]
+        args = ["--models", *models,
+                "--seeds", *[str(i) for i in range(self.seeds.value())],
+                "--fee", f"{self.fee.value() / 100:.6f}",
+                "--tax", f"{self.tax.value() / 100:.6f}",
+                "--slippage", f"{self.slip.value() / 100:.6f}",
+                "--sizing", self.sizing.currentData(),
+                "--max-weight", f"{self.max_weight.value() / 100:.4f}",
+                "--out", self.out_dir.text()]
+        return models, args
+
+    def run(self, demo=False):
+        if not self.check_python():
+            QMessageBox.warning(self, "확인", "분석용 Python 경로를 확인하세요.")
+            return
+        models, common = self._common_args()
+        if not models:
+            QMessageBox.warning(self, "확인", "모델을 하나 이상 선택하세요.")
+            return
+        a, b = self.test_from.value(), self.test_to.value()
+        if a > b:
+            QMessageBox.warning(self, "확인", "테스트 연도 범위를 확인하세요.")
+            return
+        if demo:
+            args = ["run_prediction.py", "--demo", *common]
+            self.n_folds = 3
+        else:
+            d = self.data_dir.text()
+            if not glob.glob(str(ROOT / d / "*.csv")):
+                QMessageBox.warning(self, "확인", f"{d} 에 CSV 가 없습니다. [데이터] 탭에서 먼저 받으세요.")
+                return
+            years = [str(y) for y in range(a, b + 1)]
+            args = ["run_prediction.py", "--data-dir", d, "--test-years", *years,
+                    "--mode", self.mode.currentText(),
+                    "--train-window", str(self.train_window.value())]
+            mk = self.market_csv.text()
+            if mk:
+                if not (ROOT / mk).is_file() and not os.path.isfile(mk):
+                    QMessageBox.warning(self, "확인", f"시장 기준 CSV 가 없습니다: {mk}\n비우면 시장 feature 없이 실행합니다.")
+                    return
+                args += ["--market", mk]
+            ev = self.events_csv.text()
+            if ev:
+                args += ["--events", ev]
+            if self.first_train.value():
+                args += ["--first-train-year", str(self.first_train.value())]
+            args += common
+            self.n_folds = len(years)
+        self.fold_i = 0
+        self.btn_run.setEnabled(False)
+        self.btn_demo.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.win.save_settings()
+        self.runner.start(self.py64.text(), args, self._on_line, self._on_done)
+
+    def _on_line(self, ln):
+        if re.match(r"\[test\d{4}\]", ln):
+            self.fold_i += 1
+            self.runner.set_progress(self.fold_i - 1, self.n_folds + 1)
+        elif ln.startswith("═══ 1."):
+            self.runner.set_progress(self.n_folds, self.n_folds + 1)
+
+    def _on_done(self, ok):
+        self.btn_run.setEnabled(True)
+        self.btn_demo.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        if ok:
+            self.win.results_tab.out_dir.setText(self.out_dir.text())
+            self.win.results_tab.load()
+            self.win.tabs.setCurrentWidget(self.win.results_tab)
+
+
+# ---------------------------------------------------------------------------
+# 3. 결과 탭
+# ---------------------------------------------------------------------------
+PCT_COLS = {"cagr", "mdd", "ann_vol", "exposure", "hit_ratio", "excess_cagr", "total_return"}
+BT_COLS = [("cagr", "CAGR"), ("sharpe", "Sharpe"), ("sortino", "Sortino"), ("mdd", "MDD"),
+           ("ann_vol", "연변동성"), ("exposure", "평균 투자비중"), ("hit_ratio", "적중률"),
+           ("turnover_ann", "연 회전율"), ("breakeven_cost_bps", "손익분기 비용(bps)"),
+           ("excess_cagr", "초과 CAGR")]
+
+
+def _fmt(col, v):
+    if pd.isna(v):
+        return "-"
+    if col in PCT_COLS:
+        return f"{v:+.2%}" if col in ("cagr", "excess_cagr", "total_return") else f"{v:.2%}"
+    if col in ("turnover_ann", "breakeven_cost_bps"):
+        return f"{v:,.1f}"
+    return f"{v:.3f}"
+
+
+class ResultsTab(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        root = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("결과 폴더"))
+        self.out_dir = PathEdit("data/prediction")
+        top.addWidget(self.out_dir, 1)
+        b = QPushButton("불러오기")
+        b.clicked.connect(self.load)
+        b2 = QPushButton("폴더 열기")
+        b2.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(ROOT / self.out_dir.text()))))
+        top.addWidget(b)
+        top.addWidget(b2)
+        root.addLayout(top)
+        self.summary = QLabel("분석을 실행하거나 결과 폴더를 불러오세요.")
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet(f"color:{C_DIM}; padding:4px;")
+        root.addWidget(self.summary)
+
+        self.sub = QTabWidget()
+        root.addWidget(self.sub, 1)
+
+        # 요약
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.addWidget(QLabel("비용 차감 백테스트 (test 구간 연결)"))
+        self.bt_table = _make_table(["모델"] + [h for _, h in BT_COLS])
+        v.addWidget(self.bt_table, 1)
+        split = QSplitter(Qt.Horizontal)
+        pw = QWidget()
+        pv = QVBoxLayout(pw)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.addWidget(QLabel("상승확률 예측 (fold 평균)"))
+        self.pred_table = _make_table(["모델", "AUC", "정확도", "Brier", "Rank IC", "IC t"])
+        pv.addWidget(self.pred_table)
+        vw = QWidget()
+        vv = QVBoxLayout(vw)
+        vv.setContentsMargins(0, 0, 0, 0)
+        vv.addWidget(QLabel("5일 변동성 예측 (fold 평균)"))
+        self.vol_table = _make_table(["모델", "RMSE", "QLIKE", "90% 구간 coverage"])
+        vv.addWidget(self.vol_table)
+        split.addWidget(pw)
+        split.addWidget(vw)
+        v.addWidget(split, 1)
+        self.sub.addTab(w, "요약")
+
+        # 누적수익 차트
+        self.chart_w = QWidget()
+        self.chart_l = QVBoxLayout(self.chart_w)
+        self.canvas = None
+        self.sub.addTab(self.chart_w, "누적수익")
+
+        # 비용 민감도
+        w2 = QWidget()
+        v2 = QVBoxLayout(w2)
+        self.cost_label = QLabel("")
+        v2.addWidget(self.cost_label)
+        self.cost_table = _make_table(["비용 배수", "CAGR", "Sharpe", "MDD"])
+        v2.addWidget(self.cost_table)
+        self.sub.addTab(w2, "비용 민감도")
+
+        # 리포트
+        self.report = QPlainTextEdit()
+        self.report.setReadOnly(True)
+        self.report.setFont(mono_font())
+        self.report.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.sub.addTab(self.report, "전체 리포트")
+
+    def _path(self, name):
+        d = self.out_dir.text()
+        base = Path(d) if os.path.isabs(d) else ROOT / d
+        return base / name
+
+    def load(self):
+        p = self._path("backtest_summary.csv")
+        if not p.is_file():
+            self.summary.setText(f"결과가 없습니다: {p}")
+            return
+        bt = pd.read_csv(p, index_col=0)
+        best = bt.drop(index="naive", errors="ignore")["sharpe"].idxmax() \
+            if len(bt.drop(index="naive", errors="ignore")) else None
+        naive_sharpe = bt.loc["naive", "sharpe"] if "naive" in bt.index else None
+
+        self.bt_table.setRowCount(len(bt))
+        for i, (name, row) in enumerate(bt.iterrows()):
+            self.bt_table.setItem(i, 0, _num_item(name, Qt.AlignCenter, bold=name == best))
+            for j, (col, _) in enumerate(BT_COLS, 1):
+                v = row.get(col, float("nan"))
+                color = None
+                if col == "sharpe" and naive_sharpe is not None and name != "naive":
+                    # naive(항상 보유)보다 나으면 초록, 못하면 흐리게
+                    color = C_GREEN if v > naive_sharpe else C_DIM
+                elif col in ("cagr", "excess_cagr") and not pd.isna(v):
+                    color = C_RED if v > 0 else C_ACCENT   # 한국식: 수익 빨강, 손실 파랑
+                self.bt_table.setItem(i, j, _num_item(_fmt(col, v), color=color, bold=name == best))
+
+        fm = self._path("fold_metrics.csv")
+        if fm.is_file():
+            f = pd.read_csv(fm).groupby("model", sort=False)[
+                ["auc", "accuracy", "brier", "ic_mean", "ic_t"]].mean()
+            self.pred_table.setRowCount(len(f))
+            for i, (name, r) in enumerate(f.iterrows()):
+                self.pred_table.setItem(i, 0, _num_item(name, Qt.AlignCenter))
+                for j, c in enumerate(["auc", "accuracy", "brier", "ic_mean", "ic_t"], 1):
+                    color = (C_GREEN if r[c] > 0.5 else None) if c == "auc" and name != "naive" else None
+                    self.pred_table.setItem(i, j, _num_item("-" if pd.isna(r[c]) else f"{r[c]:.4f}",
+                                                            color=color))
+        vm = self._path("vol_metrics.csv")
+        if vm.is_file():
+            f = pd.read_csv(vm).groupby("model", sort=False)[["rmse", "qlike", "coverage90"]].mean()
+            self.vol_table.setRowCount(len(f))
+            for i, (name, r) in enumerate(f.iterrows()):
+                self.vol_table.setItem(i, 0, _num_item(name, Qt.AlignCenter))
+                for j, c in enumerate(["rmse", "qlike", "coverage90"], 1):
+                    self.vol_table.setItem(i, j, _num_item(f"{r[c]:.4f}"))
+
+        cs = self._path("cost_sensitivity.csv")
+        if cs.is_file():
+            c = pd.read_csv(cs)
+            self.cost_label.setText(f"Sharpe 가 가장 높은 모델({best}) 기준. "
+                                    "비용 배수 1 = 현재 설정한 수수료·세금·슬리피지")
+            self.cost_table.setRowCount(len(c))
+            for i, r in c.iterrows():
+                self.cost_table.setItem(i, 0, _num_item(f"{r['cost_x']:g}배", Qt.AlignCenter))
+                self.cost_table.setItem(i, 1, _num_item(f"{r['cagr']:+.2%}",
+                                                        color=C_RED if r["cagr"] > 0 else C_ACCENT))
+                self.cost_table.setItem(i, 2, _num_item(f"{r['sharpe']:.3f}"))
+                self.cost_table.setItem(i, 3, _num_item(f"{r['mdd']:.2%}"))
+
+        rp = self._path("report.txt")
+        self.report.setPlainText(rp.read_text(encoding="utf-8") if rp.is_file() else "")
+        bench = re.search(r"동일가중 보유.*", self.report.toPlainText())
+
+        msg = [f"불러온 결과: {self._path('')}"]
+        if best is not None and naive_sharpe is not None:
+            bs = bt.loc[best, "sharpe"]
+            verdict = ("항상 보유(naive)보다 Sharpe 가 높습니다." if bs > naive_sharpe
+                       else "비용 차감 후 어떤 모델도 항상 보유(naive)를 이기지 못했습니다.")
+            msg.append(f"최고 모델 {best}: Sharpe {bs:.2f} (naive {naive_sharpe:.2f}) — {verdict}")
+        if bench:
+            msg.append(bench.group(0))
+        self.summary.setText("\n".join(msg))
+        self.summary.setStyleSheet(f"color:{C_TEXT}; padding:4px;")
+        self._draw_chart(bt.index.tolist(), best)
+
+    def _draw_chart(self, models, best):
+        try:
+            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+            from matplotlib.figure import Figure
+        except ImportError:
+            if self.canvas is None:
+                self.chart_l.addWidget(QLabel("차트에는 matplotlib 이 필요합니다 (pip install matplotlib)."))
+                self.canvas = False
+            return
+        import matplotlib
+        from matplotlib import font_manager
+        names = {f.name for f in font_manager.fontManager.ttflist}
+        for fn in ("Malgun Gothic", "NanumGothic", "AppleGothic"):
+            if fn in names:
+                matplotlib.rcParams["font.family"] = fn
+                break
+        matplotlib.rcParams["axes.unicode_minus"] = False
+        if not self.canvas:
+            self.fig = Figure(figsize=(10, 5), facecolor=C_PANEL)
+            self.canvas = FigureCanvasQTAgg(self.fig)
+            self.chart_l.addWidget(self.canvas)
+        self.fig.clear()
+        ax = self.fig.add_subplot(111, facecolor=C_PANEL2)
+        for name in models:
+            p = self._path(f"backtest_daily_{name}.csv")
+            if not p.is_file():
+                continue
+            d = pd.read_csv(p, index_col=0, parse_dates=True)
+            eq = (1 + d["net"].fillna(0)).cumprod()
+            style = dict(lw=2.2) if name == best else dict(lw=1.0, alpha=0.75)
+            if name == "naive":
+                style = dict(lw=1.4, ls="--", color=C_DIM)
+            ax.plot(eq.index, eq.values, label=name, **style)
+        ax.axhline(1.0, color=C_BORDER, lw=0.8)
+        ax.set_title("비용 차감 누적수익 (test 구간 연결, 시작=1)", color=C_TEXT)
+        ax.tick_params(colors=C_DIM)
+        for sp in ax.spines.values():
+            sp.set_color(C_BORDER)
+        ax.grid(color=C_BORDER, lw=0.5, alpha=0.6)
+        leg = ax.legend(facecolor=C_PANEL, edgecolor=C_BORDER, fontsize=9)
+        for t in leg.get_texts():
+            t.set_color(C_TEXT)
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.fig.tight_layout()
+        self.canvas.draw()
+
+
+# ---------------------------------------------------------------------------
+# 메인 윈도우
+# ---------------------------------------------------------------------------
+class PredictionWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("수익률·변동성 예측 연구")
+        self.resize(1280, 820)
+        self.setStyleSheet(QSS)
+        self.tabs = QTabWidget()
+        self.data_tab = DataTab(self)
+        self.analysis_tab = AnalysisTab(self)
+        self.results_tab = ResultsTab(self)
+        self.tabs.addTab(self.data_tab, "1. 데이터")
+        self.tabs.addTab(self.analysis_tab, "2. 분석")
+        self.tabs.addTab(self.results_tab, "3. 결과")
+        self.setCentralWidget(self.tabs)
+        self.statusBar().showMessage("Python 인터프리터 확인 중…")
+        self.load_settings()
+        QApplication.processEvents()
+        self._detect_pythons()
+        self.data_tab.refresh_files()
+        if self.results_tab._path("backtest_summary.csv").is_file():
+            self.results_tab.load()
+
+    def _detect_pythons(self):
+        if not self.data_tab.py32.text():
+            self.data_tab.py32.setText(find_python(32, need=("PyQt5", "pandas")))
+        if not self.analysis_tab.py64.text():
+            p = find_python(64, need=("pandas", "numpy")) or find_python(32, need=("pandas",))
+            self.analysis_tab.py64.setText(p)
+        ok32 = self.data_tab.check_python()
+        ok64 = self.analysis_tab.check_python()
+        self.statusBar().showMessage(
+            f"데이터용 Python: {'준비됨' if ok32 else '확인 필요'} · "
+            f"분석용 Python: {'준비됨' if ok64 else '확인 필요'} · 작업 폴더: {ROOT}")
+
+    # ── 설정 저장/복원 ────────────────────────────────────────────────────
+    def _fields(self):
+        d, a = self.data_tab, self.analysis_tab
+        return {
+            "codes": (lambda: d.codes.toPlainText(), d.codes.setPlainText),
+            "market": (d.market.text, d.market.setText),
+            "start": (lambda: d.start.date().toString("yyyy-MM-dd"),
+                      lambda v: d.start.setDate(QDate.fromString(v, "yyyy-MM-dd"))),
+            "ohlcv_dir": (d.out_dir.text, d.out_dir.setText),
+            "market_dir": (d.market_dir.text, d.market_dir.setText),
+            "py32": (d.py32.text, d.py32.setText),
+            "py64": (a.py64.text, a.py64.setText),
+            "data_dir": (a.data_dir.text, a.data_dir.setText),
+            "market_csv": (a.market_csv.text, a.market_csv.setText),
+            "events_csv": (a.events_csv.text, a.events_csv.setText),
+            "test_from": (a.test_from.value, a.test_from.setValue),
+            "test_to": (a.test_to.value, a.test_to.setValue),
+            "mode": (a.mode.currentText, a.mode.setCurrentText),
+            "train_window": (a.train_window.value, a.train_window.setValue),
+            "first_train": (a.first_train.value, a.first_train.setValue),
+            "models": (lambda: [k for k, cb in a.model_checks.items() if cb.isChecked()],
+                       lambda v: [cb.setChecked(k in v) for k, cb in a.model_checks.items()]),
+            "seeds": (a.seeds.value, a.seeds.setValue),
+            "fee": (a.fee.value, a.fee.setValue),
+            "tax": (a.tax.value, a.tax.setValue),
+            "slip": (a.slip.value, a.slip.setValue),
+            "sizing": (a.sizing.currentData,
+                       lambda v: a.sizing.setCurrentIndex(max(0, a.sizing.findData(v)))),
+            "max_weight": (a.max_weight.value, a.max_weight.setValue),
+            "out_dir": (a.out_dir.text, a.out_dir.setText),
+        }
+
+    def save_settings(self):
+        try:
+            data = {k: get() for k, (get, _) in self._fields().items()}
+            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:  # noqa: BLE001 — 설정 저장 실패는 무시
+            pass
+
+    def load_settings(self):
+        if not SETTINGS_PATH.is_file():
+            return
+        try:
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return
+        for k, (_, setter) in self._fields().items():
+            if k in data:
+                try:
+                    setter(data[k])
+                except Exception:  # noqa: BLE001
+                    pass
+        self.results_tab.out_dir.setText(self.analysis_tab.out_dir.text())
+
+    def closeEvent(self, e):
+        busy = self.data_tab.runner.running() or self.analysis_tab.runner.running()
+        if busy and QMessageBox.question(
+                self, "종료", "작업이 진행 중입니다. 중지하고 종료할까요?") != QMessageBox.Yes:
+            e.ignore()
+            return
+        self.data_tab.runner.stop()
+        self.analysis_tab.runner.stop()
+        self.save_settings()
+        e.accept()
+
+
+def main():
+    app = QApplication.instance() or QApplication(sys.argv)
+    win = PredictionWindow()
+    win.show()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

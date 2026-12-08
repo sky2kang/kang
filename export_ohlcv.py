@@ -7,6 +7,7 @@
   python export_ohlcv.py 005930 000660 035420 --start 20150101
   python export_ohlcv.py --codes-file universe.txt --start 20150101
   python export_ohlcv.py 069500 --out data/market      # 시장 기준 (KODEX 200)
+  python export_ohlcv.py 005930 000660 --market 069500  # 종목 + 시장 기준을 한 번 로그인으로
 
 출력: <out>/<종목코드>.csv  (date,open,high,low,close,volume)
 
@@ -30,32 +31,42 @@ def main():
     ap.add_argument("--codes-file", help="한 줄에 종목코드 하나")
     ap.add_argument("--start", default="20150101", help="시작일 YYYYMMDD")
     ap.add_argument("--out", default=os.path.join("data", "ohlcv"))
+    ap.add_argument("--market", help="시장 기준 종목코드 (예: 069500 KODEX 200)")
+    ap.add_argument("--market-out", default=os.path.join("data", "market"))
     a = ap.parse_args()
 
     codes = list(a.codes)
     if a.codes_file:
         with open(a.codes_file, encoding="utf-8") as f:
             codes += [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
-    if not codes:
+    if not codes and not a.market:
         ap.error("종목코드를 하나 이상 지정하세요")
+    jobs = [(c, a.out) for c in codes]
+    if a.market:
+        jobs.append((a.market, a.market_out))
 
     app = QApplication(sys.argv)  # noqa: F841
     kiwoom = KiwoomAPI()
     kiwoom.login()
     mdata = MarketDataAPI(kiwoom)
-    os.makedirs(a.out, exist_ok=True)
+    print("로그인 성공 — 데이터 수신 시작", flush=True)
 
-    for i, code in enumerate(codes, 1):
+    n, ok = len(jobs), 0
+    for i, (code, out_dir) in enumerate(jobs, 1):
+        os.makedirs(out_dir, exist_ok=True)
         df = mdata.get_daily_ohlcv(code, a.start, adj_price=1)
-        path = os.path.join(a.out, f"{code}.csv")
+        path = os.path.join(out_dir, f"{code}.csv")
         if df.empty:
-            print(f"[{i}/{len(codes)}] {code}: 데이터 없음 — 건너뜀")
+            print(f"[{i}/{n}] {code}: 데이터 없음 — 건너뜀", flush=True)
             continue
         df["date"] = df["date"].dt.strftime("%Y-%m-%d")
         df.to_csv(path, index=False)
-        print(f"[{i}/{len(codes)}] {code}: {len(df)}일 "
-              f"({df['date'].iloc[0]} ~ {df['date'].iloc[-1]}) → {path}")
+        ok += 1
+        print(f"[{i}/{n}] {code}: {len(df)}일 "
+              f"({df['date'].iloc[0]} ~ {df['date'].iloc[-1]}) → {path}", flush=True)
+    print(f"완료: {ok}/{n}개 저장", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
