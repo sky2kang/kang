@@ -18,7 +18,7 @@ from prediction.metrics import auc, rank_ic
 from prediction.pipeline import PipelineConfig, build_dataset, run
 from prediction.splits import walk_forward
 from prediction.metrics import deflated_sharpe, pbo_cscv
-from prediction.targets import build_execution, build_targets
+from prediction.targets import build_execution, build_targets, purge_length
 
 
 class TestNoLookahead(unittest.TestCase):
@@ -40,6 +40,18 @@ class TestNoLookahead(unittest.TestCase):
         o = panel["open"].to_numpy()
         np.testing.assert_allclose(t["fwd_ret_1"].iloc[:-2], np.log(o[2:] / o[1:-1]))
         self.assertTrue(t["fwd_ret_1"].iloc[-2:].isna().all())
+
+    def test_multi_day_horizon(self):
+        """horizon=5: 라벨은 t+1 시가 → t+6 시가 수익, 백테스트용 fwd_ret_1 은 그대로 하루"""
+        panel, _ = D.make_synthetic(n_days=40, codes=("A",), seed=4)
+        t = build_targets(panel, cost_threshold=0.003, horizon=5)
+        o = panel["open"].to_numpy()
+        np.testing.assert_allclose(t["fwd_ret_h"].iloc[:-6], np.log(o[6:] / o[1:-5]))
+        np.testing.assert_allclose(t["fwd_ret_1"].iloc[:-2], np.log(o[2:] / o[1:-1]))
+        self.assertTrue(((t["fwd_ret_h"] > 0.003) == (t["fwd_dir"] == 1)).iloc[:-6].all())
+        # purge 는 가장 멀리 보는 target 길이 이상
+        self.assertEqual(purge_length(5, "open"), 6)
+        self.assertEqual(purge_length(1, "open"), 5)
 
     def test_targets_are_next_day(self):
         panel, _ = D.make_synthetic(n_days=50, codes=("A",), seed=2)
@@ -101,6 +113,40 @@ class TestExecution(unittest.TestCase):
         d = run_backtest(pred, cfg)["daily"]
         self.assertAlmostEqual(d["exposure"].iloc[0], 0.1)          # ADV 의 10% 까지만
         self.assertAlmostEqual(d["cost"].iloc[0], 0.1 * 0.5 * 0.02 * np.sqrt(0.1))
+
+
+class TestTradingFrequency(unittest.TestCase):
+    def _pred(self, n=10):
+        rng = np.random.default_rng(0)
+        dates = pd.bdate_range("2024-01-01", periods=n)
+        return pd.DataFrame({"date": np.repeat(dates, 2), "code": ["A", "B"] * n,
+                             "score": rng.random(2 * n), "fwd_ret_1": 0.0, "vol_hat": 0.02})
+
+    def test_rebalance_every_n_days(self):
+        pred = self._pred()
+        cfg = BacktestConfig(threshold=0.5, sizing="equal", max_weight=0.5)
+        d1 = run_backtest(pred, cfg)["daily"]
+        d5 = run_backtest(pred, cfg.with_(rebalance_every=5))["daily"]
+        # 5일 주기: 0일·5일에만 거래
+        traded = d5.index[d5["turnover"] > 0]
+        self.assertTrue(set(traded) <= {d5.index[0], d5.index[5]})
+        self.assertLess(d5["turnover"].sum(), d1["turnover"].sum())
+
+    def test_rebalance_column_overrides(self):
+        pred = self._pred().assign(rebalance=5)
+        d = run_backtest(pred, BacktestConfig(threshold=0.5, sizing="equal", max_weight=0.5))
+        self.assertEqual(d["metrics"]["rebalances"], 2)
+
+    def test_no_trade_band_skips_small_changes(self):
+        dates = pd.bdate_range("2024-01-01", periods=2)
+        pred = pd.DataFrame({"date": dates, "code": "A", "score": 1.0,
+                             "fwd_ret_1": [0.01, 0.0], "vol_hat": [0.02, 0.021]})
+        cfg = BacktestConfig(threshold=0.5, sizing="vol", target_vol=0.01, max_weight=1.0)
+        no_band = run_backtest(pred, cfg)["daily"]
+        band = run_backtest(pred, cfg.with_(no_trade_band=0.05))["daily"]
+        self.assertGreater(no_band["turnover"].iloc[1], 0)       # 비중 조금 줄이는 거래
+        self.assertEqual(band["turnover"].iloc[1], 0)            # 구간 안이라 거래 없음
+        self.assertEqual(band["turnover"].iloc[0], no_band["turnover"].iloc[0])  # 신규 매수는 그대로
 
 
 class TestOverfitting(unittest.TestCase):
@@ -258,7 +304,8 @@ class TestPipelineSmoke(unittest.TestCase):
     def test_runs_end_to_end(self):
         panel, market = D.make_synthetic(n_days=1300, codes=("A", "B", "C"), seed=7,
                                          start="2019-01-02", signal=1.0)
-        cfg = PipelineConfig(test_years=(2022, 2023), models=("naive", "logit"), seeds=(0,))
+        cfg = PipelineConfig(test_years=(2022, 2023), models=("naive", "logit"), seeds=(0,),
+                             horizon=1, rebalance_grid=(1,))
         rep = run(panel, cfg, market=market, log=lambda *_: None)
         self.assertEqual(set(rep.fold_metrics["fold"]), {"test2022", "test2023"})
         self.assertIn("logit", rep.backtest.index)
@@ -269,6 +316,17 @@ class TestPipelineSmoke(unittest.TestCase):
         self.assertEqual(len(rep.selection), 2)
         self.assertIn("equal_weight", rep.backtest.index)
         self.assertIn("Deflated Sharpe", set(rep.promotion["criterion"]))
+
+    def test_horizon_and_rebalance_selected_on_val(self):
+        panel, market = D.make_synthetic(n_days=1300, codes=("A", "B", "C"), seed=8,
+                                         start="2019-01-02", signal=1.0)
+        cfg = PipelineConfig(test_years=(2022, 2023), models=("naive", "logit"), seeds=(0,),
+                             horizon=5, rebalance_grid=(1, 5))
+        rep = run(panel, cfg, market=market, log=lambda *_: None)
+        self.assertTrue(set(rep.selection["rebalance"]) <= {1, 5})
+        self.assertTrue(set(rep.thresholds["rebalance"].dropna()) <= {1, 5})
+        self.assertIn("fwd_ret_h", rep.predictions.columns)
+        self.assertIn("예측 기간: 다음 5일", rep.text())
         # OOS 예측 행은 test 연도에만 존재
         years = rep.predictions["date"].dt.year.unique()
         self.assertEqual(sorted(years), [2022, 2023])

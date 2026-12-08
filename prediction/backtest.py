@@ -18,6 +18,13 @@
   impact_i = impact_coef × σ_i × sqrt(주문금액_i / ADV_i)     (제곱근 법칙)
   매도에는 거래세 tax 를 더한다.
 
+거래 줄이기
+  rebalance_every : N 거래일마다 목표 비중으로 맞춘다. 그 사이에는 보유 비중을 그대로 둔다
+                    (상장폐지 등으로 가격이 없어진 종목만 정리). pred 에 rebalance 열이 있으면
+                    날짜별로 그 값을 쓴다 (fold 마다 val 로 고른 주기를 이어 붙일 때).
+  no_trade_band   : 리밸런싱 날에도 계속 보유할 종목의 목표·현재 비중 차이가 이 값보다 작으면
+                    거래하지 않는다. 신규 매수와 전량 매도는 그대로 한다.
+
 포지션 크기
   선택 조건: score > threshold, 점수 상위 max_positions 종목까지
   sizing="vol"   : w_i = min(max_weight, target_vol / vol_hat_i / n_codes)
@@ -56,6 +63,8 @@ class BacktestConfig:
     max_positions: int = 0     # 0 = 제한 없음
     capital: float = 1e8       # 운용 자산 (원) — 주문 비율·시장충격 계산용
     max_participation: float = 0.05   # 주문금액 / 20일 평균 거래대금 상한
+    rebalance_every: int = 1   # N 거래일마다 리밸런싱
+    no_trade_band: float = 0.0  # 비중 차이가 이보다 작으면 거래하지 않음 (예: 0.02 = 2%p)
     cost: CostModel = None
 
     def __post_init__(self):
@@ -114,15 +123,35 @@ def run_backtest(pred, cfg=None):
     R_raw = np.exp(_pivot(pred, "fwd_ret_1", np.nan, dates, codes)) - 1
     R = np.nan_to_num(R_raw, nan=0.0)
     T = _target_weights(S, V, A, inv, cfg, n_codes)
+    if "rebalance" in pred:
+        reb = pred.groupby("date")["rebalance"].max().reindex(dates).fillna(cfg.rebalance_every)
+        reb = np.maximum(reb.to_numpy().astype(int), 1)
+    else:
+        reb = np.full(len(dates), max(int(cfg.rebalance_every), 1))
 
     c = cfg.cost
     n = len(dates)
     gross, cost, turn, expo, blocked = (np.zeros(n) for _ in range(5))
     contrib = np.zeros(n_codes)
     h = np.zeros(n_codes)                       # 표류 후 현재 비중
+    since = 10 ** 9                              # 마지막 리밸런싱 뒤 지난 거래일
+    n_rebal = 0
     for t in range(n):
-        tgt = T[t]
-        new = tgt.copy()
+        if since >= reb[t]:
+            since, rebal = 0, True
+            n_rebal += 1
+        else:
+            rebal = False
+        since += 1
+        if rebal:
+            tgt = T[t]
+            new = tgt.copy()
+            if cfg.no_trade_band > 0:
+                keep = (tgt > 0) & (h > 0) & (np.abs(tgt - h) < cfg.no_trade_band)
+                new[keep] = h[keep]
+        else:
+            new = np.where(present[t], h, 0.0)   # 리밸런싱 사이: 그대로 보유
+            tgt = new
         # 체결 제약: 살 수 없으면 늘리지 못하고, 팔 수 없으면 줄이지 못한다
         new = np.where(~can_buy[t] & (new > h), h, new)
         new = np.where(~can_sell[t] & (new < h), h, new)
@@ -154,6 +183,7 @@ def run_backtest(pred, cfg=None):
                           "exposure": expo, "blocked": blocked}, index=idx)
     m = strategy_metrics(daily["net"], daily["turnover"], daily["gross"], daily["exposure"])
     m["blocked_ann"] = float(blocked.mean() * 252)
+    m["rebalances"] = n_rebal
     # 기준: 그날 투자 가능한 전 종목 동일가중 (비용 미반영)
     Rb = np.where(inv, R_raw, np.nan)
     with np.errstate(invalid="ignore"):
@@ -175,16 +205,22 @@ def cost_sensitivity(pred, cfg, multipliers=COST_SCENARIOS):
     return pd.DataFrame(rows)
 
 
-def select_threshold(pred, cfg, grid, min_exposure=0.05):
-    """val 예측으로 Sharpe(비용 차감)가 가장 높은 임계값을 고른다. 반환 (임계값, val Sharpe)"""
+def select_threshold(pred, cfg, grid, min_exposure=0.05, rebalance_grid=None):
+    """
+    val 예측으로 Sharpe(비용 차감)가 가장 높은 (임계값, 리밸런싱 주기)를 고른다.
+    반환 (임계값, 리밸런싱 주기, val Sharpe)
+    """
+    rebalance_grid = rebalance_grid or (cfg.rebalance_every,)
     best = None
-    for th in grid:
-        m = run_backtest(pred, cfg.with_(threshold=th))["metrics"]
-        if m.get("exposure", 0) < min_exposure:
-            continue
-        if best is None or m["sharpe"] > best[1]:
-            best = (th, m["sharpe"])
+    for rb in rebalance_grid:
+        for th in grid:
+            m = run_backtest(pred, cfg.with_(threshold=th, rebalance_every=rb))["metrics"]
+            if m.get("exposure", 0) < min_exposure:
+                continue
+            if best is None or m["sharpe"] > best[2]:
+                best = (th, rb, m["sharpe"])
     if best is None:
-        th = grid[0]
-        best = (th, run_backtest(pred, cfg.with_(threshold=th))["metrics"]["sharpe"])
+        th, rb = grid[0], rebalance_grid[0]
+        best = (th, rb, run_backtest(pred, cfg.with_(threshold=th, rebalance_every=rb))
+                ["metrics"]["sharpe"])
     return best

@@ -7,8 +7,13 @@
   "close" (비교용): t일 종가 정보로 t일 종가에 체결한다고 가정 (같은 봉 체결 — 실제로는 불가능)
                  fwd_ret_1 = log(Close[t+1] / Close[t])
 
-  fwd_dir   = 1 if fwd_ret_1 > cost_threshold else 0
+  fwd_ret_h = horizon 일 보유 수익 — 모델이 맞히려는 값 (horizon=1 이면 fwd_ret_1 과 같다)
+             open : log(Open[t+1+h] / Open[t+1]),  close : log(Close[t+h] / Close[t])
+  fwd_dir   = 1 if fwd_ret_h > cost_threshold else 0
   fwd_vol_5 = std(종가 로그수익률[t+1 .. t+5])
+
+  백테스트의 일간 손익은 항상 fwd_ret_1(하루 보유 수익)로 계산한다. 예측 기간을 길게 잡으면
+  하루짜리 잡음이 줄고 신호가 천천히 바뀌어 거래가 줄어든다.
 
 체결 조건 (build_execution) — 백테스트에서만 쓴다
   can_buy  : t+1일 거래가 있고(거래량 > 0, 거래정지 아님) 시가가 상한가가 아님
@@ -18,25 +23,36 @@
 import numpy as np
 import pandas as pd
 
-TARGET_COLS = ["fwd_ret_1", "fwd_dir", "fwd_vol_5"]
-HORIZON = 5  # 가장 긴 target 이 내다보는 거래일 수 → purge 길이
+TARGET_COLS = ["fwd_ret_1", "fwd_ret_h", "fwd_dir", "fwd_vol_5"]
+HORIZON = 5  # 변동성 target 이 내다보는 거래일 수 → purge 최소 길이
+
+
+def purge_length(horizon=1, execution="open"):
+    """train·val 끝에서 버릴 거래일 수: 가장 멀리 내다보는 target 의 길이"""
+    return max(HORIZON, horizon + (1 if execution == "open" else 0))
+
+
 EXECUTIONS = ("open", "close")
 # 가격제한폭: 2015-06-15 부터 ±30%, 이전 ±15%. 호가 단위 반올림을 감안해 98% 수준에서 판정
 LIMIT_CHANGE_DATE = pd.Timestamp("2015-06-15")
 
 
-def build_targets(panel, cost_threshold=0.0, execution="open"):
+def build_targets(panel, cost_threshold=0.0, execution="open", horizon=1):
     if execution not in EXECUTIONS:
         raise ValueError(f"execution 은 {EXECUTIONS} 중 하나여야 합니다: {execution}")
+    if horizon < 1:
+        raise ValueError("horizon 은 1 이상이어야 합니다")
     parts = []
     for _, g in panel.groupby("code", sort=False):
         lr = np.log(g["close"] / g["close"].shift(1))
         t = pd.DataFrame(index=g.index)
         if execution == "open":
             t["fwd_ret_1"] = np.log(g["open"].shift(-2) / g["open"].shift(-1))
+            t["fwd_ret_h"] = np.log(g["open"].shift(-1 - horizon) / g["open"].shift(-1))
         else:
             t["fwd_ret_1"] = lr.shift(-1)
-        t["fwd_dir"] = (t["fwd_ret_1"] > cost_threshold).astype(float).where(t["fwd_ret_1"].notna())
+            t["fwd_ret_h"] = np.log(g["close"].shift(-horizon) / g["close"])
+        t["fwd_dir"] = (t["fwd_ret_h"] > cost_threshold).astype(float).where(t["fwd_ret_h"].notna())
         t["fwd_vol_5"] = lr.rolling(HORIZON).std().shift(-HORIZON)
         parts.append(t)
     return pd.concat(parts).loc[panel.index]

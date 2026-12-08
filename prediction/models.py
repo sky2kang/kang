@@ -22,10 +22,15 @@ class Dataset:
     X: np.ndarray            # (n, p) feature, 결측 없음
     feature_names: list
     y_dir: np.ndarray        # (n,) 0/1, 마지막 행은 NaN 가능
-    y_ret: np.ndarray
+    y_ret: np.ndarray        # 예측 기간(horizon) 보유 수익 — 모델 target
     y_vol: np.ndarray
     code: np.ndarray
     date: np.ndarray
+    y_hold: np.ndarray = None   # 하루 보유 수익 (백테스트용). None 이면 y_ret 과 같다
+
+    def __post_init__(self):
+        if self.y_hold is None:
+            self.y_hold = self.y_ret
 
     def col(self, name):
         return self.X[:, self.feature_names.index(name)]

@@ -46,6 +46,12 @@ def main(argv=None):
                     default=["naive", "momentum", "reversal", "logit", "lgbm", "gru"])
     ap.add_argument("--execution", choices=["open", "close"], default="open",
                     help="open = t+1일 시가 체결 (기본), close = 같은 봉 종가 체결 (비교용)")
+    ap.add_argument("--horizon", type=int, default=5,
+                    help="예측 기간(거래일): 다음 N일 보유 수익의 상승 여부를 맞힌다")
+    ap.add_argument("--rebalance", type=int, nargs="+", default=[1, 5, 10],
+                    help="리밸런싱 주기 후보(거래일). fold 마다 val 로 고른다")
+    ap.add_argument("--no-trade-band", type=float, default=0.02,
+                    help="비중 차이가 이보다 작으면 거래하지 않음 (0.02 = 2%%p)")
     ap.add_argument("--universe", help="투자 유니버스 CSV (point-in-time)")
     ap.add_argument("--suspensions", help="거래정지 구간 CSV")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
@@ -78,9 +84,11 @@ def main(argv=None):
         test_years=tuple(a.test_years), first_train_year=a.first_train_year, mode=a.mode,
         train_window=a.train_window, models=tuple(a.models), seeds=tuple(a.seeds),
         label_cost=a.label_cost, execution=a.execution, n_prior_trials=count_trials(a.out),
+        horizon=a.horizon, rebalance_grid=tuple(a.rebalance),
         backtest=BacktestConfig(sizing=a.sizing, max_weight=a.max_weight,
                                 max_positions=a.max_positions, capital=a.capital,
                                 max_participation=a.max_participation,
+                                no_trade_band=a.no_trade_band,
                                 cost=CostModel(a.fee, a.tax, a.slippage, a.impact)))
     report = run(panel, cfg, market=market, events=events, universe=universe,
                  suspensions=suspensions)

@@ -25,7 +25,7 @@ from .metrics import (calibration_table, classification_metrics, concentration, 
                       market_regimes, monthly_table, pbo_cscv, period_returns, rank_ic,
                       regime_table, regression_metrics, strategy_metrics, vol_metrics)
 from .splits import walk_forward
-from .targets import HORIZON, build_execution, build_targets
+from .targets import build_execution, build_targets, purge_length
 
 EXEC_COLS = ["can_buy", "can_sell", "adv", "investable"]
 
@@ -40,13 +40,15 @@ class PipelineConfig:
     seeds: tuple = (0, 1, 2)
     label_cost: float = None          # None → 왕복 거래비용
     execution: str = "open"           # "open" = 다음날 시가 체결, "close" = 같은 봉 종가 체결(비교용)
+    horizon: int = 5                  # 예측 기간(거래일): 다음 horizon 일 보유 수익의 상승 여부를 맞힌다
+    rebalance_grid: tuple = (1, 5, 10)  # 리밸런싱 주기 후보 — fold 마다 val 로 고른다
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     quantile_grid: tuple = (0.5, 0.6, 0.7, 0.8, 0.9)
     n_prior_trials: int = 0           # 같은 결과 폴더에서 이전에 돌린 횟수 → Deflated Sharpe 보정
 
 
 def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="open",
-                  universe=None, suspensions=None):
+                  universe=None, suspensions=None, horizon=1):
     feats = build_features(panel)
     if market is not None:
         feats = add_market_features(panel, feats, market)
@@ -54,7 +56,7 @@ def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="op
         feats = add_cross_section_features(panel, feats)
     if events is not None:
         feats = pd.concat([feats, align_events(panel, events)], axis=1)
-    tg = build_targets(panel, label_cost, execution)
+    tg = build_targets(panel, label_cost, execution, horizon)
     ex = build_execution(panel, execution, halted=in_intervals(panel, suspensions))
     ex["investable"] = in_intervals(panel, universe) if universe is not None else True
     feats = feats.replace([np.inf, -np.inf], np.nan)
@@ -64,9 +66,9 @@ def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="op
     tg = tg.loc[keep].reset_index(drop=True)
     ds = M.Dataset(
         X=feats.loc[keep].to_numpy(dtype=float), feature_names=list(feats.columns),
-        y_dir=tg["fwd_dir"].to_numpy(float), y_ret=tg["fwd_ret_1"].to_numpy(float),
+        y_dir=tg["fwd_dir"].to_numpy(float), y_ret=tg["fwd_ret_h"].to_numpy(float),
         y_vol=tg["fwd_vol_5"].to_numpy(float), code=meta["code"].to_numpy(),
-        date=meta["date"].to_numpy())
+        date=meta["date"].to_numpy(), y_hold=tg["fwd_ret_1"].to_numpy(float))
     return ds, meta
 
 
@@ -90,7 +92,7 @@ def _fit_predict(cls, ds, fold, seeds):
 def _signal_frame(meta, idx, score, ds, vol_hat):
     f = meta.iloc[idx][["date", "code"] + EXEC_COLS].reset_index(drop=True)
     f["score"] = score
-    f["fwd_ret_1"] = ds.y_ret[idx]
+    f["fwd_ret_1"] = ds.y_hold[idx]
     f["vol_hat"] = vol_hat
     return f
 
@@ -109,14 +111,15 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
     c = cfg.backtest.cost
     label_cost = cfg.label_cost if cfg.label_cost is not None \
         else 2 * (c.fee + c.slippage) + c.tax
-    ds, meta = build_dataset(panel, market, events, label_cost, cfg.execution, universe, suspensions)
+    ds, meta = build_dataset(panel, market, events, label_cost, cfg.execution, universe,
+                             suspensions, cfg.horizon)
     folds = walk_forward(ds.date, cfg.test_years, cfg.first_train_year, cfg.mode,
-                         cfg.train_window, purge=HORIZON)
+                         cfg.train_window, purge=purge_length(cfg.horizon, cfg.execution))
     if not folds:
         raise ValueError("유효한 fold 가 없습니다. test_years 와 데이터 기간을 확인하세요.")
     exec_label = "t+1일 시가 체결" if cfg.execution == "open" else "t일 종가 체결(같은 봉, 비교용)"
     log(f"데이터: {len(ds.X):,}행, 종목 {meta['code'].nunique()}개, feature {len(ds.feature_names)}개, "
-        f"상승 라벨 기준 > {label_cost:.4f}, {exec_label}")
+        f"예측 기간 {cfg.horizon}일, 상승 라벨 기준 > {label_cost:.4f}, {exec_label}")
     warnings = []
     w = survivorship_warning(panel, universe)
     if w:
@@ -139,7 +142,8 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         te = fold.test_idx
         frame = meta.iloc[te][["date", "code"]].copy()
         frame["fold"] = fold.name
-        frame["fwd_ret_1"], frame["fwd_dir"], frame["fwd_vol_5"] = ds.y_ret[te], ds.y_dir[te], ds.y_vol[te]
+        frame["fwd_ret_1"], frame["fwd_ret_h"] = ds.y_hold[te], ds.y_ret[te]
+        frame["fwd_dir"], frame["fwd_vol_5"] = ds.y_dir[te], ds.y_vol[te]
 
         # 변동성: 포지션 크기 결정에도 쓰므로 먼저 학습
         vol_val, vol_test = {}, {}
@@ -148,7 +152,7 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
             vol_val[cls.name], vol_test[cls.name] = m.predict(ds, fold.val_idx), m.predict(ds, te)
             frame[f"vol_{cls.name}"] = vol_test[cls.name]
             vol_rows.append({"fold": fold.name, "model": cls.name,
-                             **vol_metrics(ds.y_vol[te], vol_test[cls.name], ds.y_ret[te])})
+                             **vol_metrics(ds.y_vol[te], vol_test[cls.name], ds.y_hold[te])})
         vh_val, vh_test = vol_val["har_vol"], vol_test["har_vol"]
 
         # 수익률 회귀
@@ -205,13 +209,20 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
             val_sig = _signal_frame(meta, fold.val_idx, pv, ds, vh_val)
             if np.ptp(pv) < 1e-12:      # 상수 예측(naive) → 항상 보유 = buy & hold
                 th = -np.inf
-                val_sharpe = run_backtest(val_sig.assign(score=1.0), bcfg)["metrics"]["sharpe"]
+                rb, val_sharpe = None, -np.inf
+                for r in cfg.rebalance_grid:   # 항상 보유도 비중 조정 주기는 val 로 고른다
+                    sh = run_backtest(val_sig.assign(score=1.0),
+                                      bcfg.with_(rebalance_every=r))["metrics"]["sharpe"]
+                    if sh > val_sharpe:
+                        rb, val_sharpe = r, sh
             else:
                 grid = [float(np.quantile(pv, q)) for q in cfg.quantile_grid]
-                th, val_sharpe = select_threshold(val_sig, cfg.backtest, grid)
+                th, rb, val_sharpe = select_threshold(val_sig, cfg.backtest, grid,
+                                                      rebalance_grid=cfg.rebalance_grid)
             thresholds.append({"fold": fold.name, "model": name, "threshold": th,
-                               "val_sharpe": val_sharpe})
+                               "rebalance": rb, "val_sharpe": val_sharpe})
             ts = _signal_frame(meta, fold.test_idx, pt - th, ds, vh_test)
+            ts["rebalance"] = rb
             parts.append(ts)
             by_fold.setdefault(fold.name, {})[name] = (val_sharpe, ts)
         test_sigs[name] = pd.concat(parts, ignore_index=True)
@@ -220,10 +231,12 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
     for fold in folds:
         cands = by_fold[fold.name]
         pick = max(cands, key=lambda n: cands[n][0])
+        rb = int(cands[pick][1]["rebalance"].iloc[0])
         selection.append({"fold": fold.name, "test_year": fold.test_year, "selected": pick,
-                          "val_sharpe": cands[pick][0]})
+                          "rebalance": rb, "val_sharpe": cands[pick][0]})
         sel_parts.append(cands[pick][1])
-        log(f"[{fold.name}] val 기준 선택: {pick} (val Sharpe {cands[pick][0]:.2f})")
+        log(f"[{fold.name}] val 기준 선택: {pick}, {rb}일마다 리밸런싱 "
+            f"(val Sharpe {cands[pick][0]:.2f})")
     test_sigs = {"selected": pd.concat(sel_parts, ignore_index=True), **test_sigs}
 
     bt, bt_daily, contribs = {}, {}, {}
@@ -276,7 +289,9 @@ def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=No
         predictions=pd.concat(oos, ignore_index=True), importances=importances,
         feature_names=ds.feature_names, selection=pd.DataFrame(selection), yearly=yearly,
         monthly=monthly_table(sel_net), regimes=reg_tab, concentration=conc, dsr=dsr, pbo=pbo,
-        warnings=warnings, execution=cfg.execution, universe_given=universe is not None)
+        warnings=warnings, execution=cfg.execution, universe_given=universe is not None,
+        horizon=cfg.horizon, rebalance_grid=tuple(cfg.rebalance_grid),
+        no_trade_band=cfg.backtest.no_trade_band)
     rep.promotion = promotion_checklist(rep)
     return rep
 
@@ -376,6 +391,9 @@ class Report:
     execution: str = "open"
     universe_given: bool = False
     promotion: pd.DataFrame = None
+    horizon: int = 1
+    rebalance_grid: tuple = (1,)
+    no_trade_band: float = 0.0
 
     def calibration(self, model):
         p = self.predictions.dropna(subset=["fwd_dir"])
@@ -388,6 +406,9 @@ class Report:
         exec_label = "t일 종가 신호 → t+1일 시가 체결" if self.execution == "open" \
             else "t일 종가 신호 → t일 종가 체결 (같은 봉, 실제로는 불가능 — 비교용)"
         L.append(f"체결 가정: {exec_label}")
+        L.append(f"예측 기간: 다음 {self.horizon}일 보유 수익 / 리밸런싱 주기 후보: "
+                 f"{', '.join(f'{r}일' for r in self.rebalance_grid)} (val 로 선택) / "
+                 f"무거래 구간: {self.no_trade_band * 100:.1f}%p")
         for w in self.warnings:
             L.append(f"경고: {w}")
 
@@ -410,7 +431,7 @@ class Report:
             L.append("\n── seed 별 AUC (재현성) ──")
             L.append(self.seed_metrics.to_string(index=False, float_format=fmt))
 
-        L.append("\n═══ 2. 다음 1일 로그수익률 예측 ═══")
+        L.append(f"\n═══ 2. 다음 {self.horizon}일 로그수익률 예측 ═══")
         L.append(self.ret_metrics.drop(columns=["ic_type"]).to_string(index=False, float_format=fmt))
         L.append("mae/rmse 가 *_zero(0 예측) 보다 작아야 의미가 있다.")
 
@@ -427,7 +448,8 @@ class Report:
 
         L.append("\n═══ 5. 비용 차감 백테스트 (test 구간 연결) ═══")
         cols = ["cagr", "sharpe", "sortino", "mdd", "calmar", "max_dd_days", "ann_vol", "exposure",
-                "hit_ratio", "payoff", "expectancy_bps", "turnover_ann", "breakeven_cost_bps",
+                "hit_ratio", "payoff", "expectancy_bps", "turnover_ann", "rebalances",
+                "breakeven_cost_bps",
                 "excess_cagr"]
         L.append(self.backtest[[c for c in cols if c in self.backtest]].astype(float)
                  .to_string(float_format=fmt))
@@ -500,7 +522,9 @@ class Report:
         """시험 횟수 기록 — 다음 실행의 Deflated Sharpe 가 이 횟수만큼 더 엄격해진다."""
         s = self.backtest.loc["selected"]
         row = pd.DataFrame([{"run_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
-                             "execution": self.execution, "sharpe": s["sharpe"],
+                             "execution": self.execution, "horizon": self.horizon,
+                             "rebalance_grid": " ".join(map(str, self.rebalance_grid)),
+                             "no_trade_band": self.no_trade_band, "sharpe": s["sharpe"],
                              "cagr": s["cagr"], "dsr": (self.dsr or {}).get("dsr")}])
         f = out / "trials.csv"
         row.to_csv(f, mode="a", header=not f.exists(), index=False)

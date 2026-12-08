@@ -727,6 +727,26 @@ class AnalysisTab(QWidget):
         self.max_positions.setSpecialValueText("제한 없음")
         xf.addRow("최대 보유 종목 수", self.max_positions)
         left.addWidget(xbox)
+
+        tbox = QGroupBox("예측 기간·거래 빈도")
+        tf = QFormLayout(tbox)
+        self.horizon = QSpinBox()
+        self.horizon.setRange(1, 20)
+        self.horizon.setValue(5)
+        self.horizon.setSuffix(" 일")
+        self.horizon.setToolTip("다음 N 거래일 보유 수익의 상승 여부를 예측한다.\n"
+                                "길게 잡을수록 하루짜리 잡음이 줄고 신호가 천천히 바뀌어 거래가 줄어든다")
+        tf.addRow("예측 기간", self.horizon)
+        self.rebalance = QLineEdit("1 5 10")
+        self.rebalance.setToolTip("리밸런싱 주기 후보(거래일, 공백 구분).\n"
+                                  "fold 마다 검증 연도 성과로 하나를 고른다 (test 는 보지 않음)")
+        tf.addRow("리밸런싱 주기 후보 (일)", self.rebalance)
+        self.band = self._pct_spin(2, 0.5, maximum=20)
+        self.band.setDecimals(1)
+        self.band.setToolTip("리밸런싱 날에도 목표 비중과 현재 비중 차이가 이 값(%p)보다 작으면 거래하지 않는다.\n"
+                             "신규 매수와 전량 매도는 그대로 한다")
+        tf.addRow("무거래 구간 (%p)", self.band)
+        left.addWidget(tbox)
         left.addStretch()
 
         right = QVBoxLayout()
@@ -823,6 +843,10 @@ class AnalysisTab(QWidget):
         self.py64_status.setStyleSheet(f"color:{C_GREEN if ok and not missing else (C_YELLOW if ok else C_RED)};")
         return ok
 
+    def rebalance_days(self):
+        days = sorted({int(x) for x in re.findall(r"\d+", self.rebalance.text()) if int(x) >= 1})
+        return [str(d) for d in days] or ["1"]
+
     def _common_args(self):
         models = [k for k, cb in self.model_checks.items() if cb.isChecked()]
         args = ["--models", *models,
@@ -837,6 +861,9 @@ class AnalysisTab(QWidget):
                 "--max-participation", f"{self.participation.value() / 100:.4f}",
                 "--impact", f"{self.impact.value():.3f}",
                 "--max-positions", str(self.max_positions.value()),
+                "--horizon", str(self.horizon.value()),
+                "--rebalance", *self.rebalance_days(),
+                "--no-trade-band", f"{self.band.value() / 100:.4f}",
                 "--out", self.out_dir.text()]
         return models, args
 
@@ -1003,7 +1030,7 @@ class ResultsTab(QWidget):
         sv = QVBoxLayout(sw)
         sv.setContentsMargins(0, 0, 0, 0)
         sv.addWidget(QLabel("fold 별 모델 선택 (validation 기준)"))
-        self.sel_table = _make_table(["test 연도", "선택 모델", "val Sharpe"])
+        self.sel_table = _make_table(["test 연도", "선택 모델", "리밸런싱", "val Sharpe"])
         sv.addWidget(self.sel_table)
         yw = QWidget()
         yv = QVBoxLayout(yw)
@@ -1026,7 +1053,8 @@ class ResultsTab(QWidget):
         w3 = QWidget()
         v3 = QVBoxLayout(w3)
         lab = QLabel("test 구간 종목별 결과. 보유 수익 = 기간 내내 들고 있었을 때 수익(비용 제외), "
-                     "AUC = 그 종목에서 다음날 상승 여부를 맞힌 정도 (0.5 = 동전 던지기)")
+                     "상승 라벨 비율 = 예측 기간 수익이 왕복 비용을 넘은 날의 비율, "
+                     "AUC = 그 종목에서 상승 여부를 맞힌 정도 (0.5 = 동전 던지기)")
         lab.setWordWrap(True)
         lab.setStyleSheet(f"color:{C_DIM};")
         v3.addWidget(lab)
@@ -1164,7 +1192,10 @@ class ResultsTab(QWidget):
             for i, r in sel.iterrows():
                 self.sel_table.setItem(i, 0, _num_item(str(r["test_year"]), Qt.AlignCenter))
                 self.sel_table.setItem(i, 1, _num_item(r["selected"], Qt.AlignCenter))
-                self.sel_table.setItem(i, 2, _num_item(f"{r['val_sharpe']:.2f}"))
+                rb = r.get("rebalance")
+                self.sel_table.setItem(i, 2, _num_item("-" if pd.isna(rb) else f"{int(rb)}일마다",
+                                                       Qt.AlignCenter))
+                self.sel_table.setItem(i, 3, _num_item(f"{r['val_sharpe']:.2f}"))
         yf = self._path("yearly_returns.csv")
         if yf.is_file():
             y = pd.read_csv(yf, index_col=0)
@@ -1202,7 +1233,7 @@ class ResultsTab(QWidget):
         pr = pd.read_csv(pp, dtype={"code": str})
         models = [c[len("score_"):] for c in pr.columns
                   if c.startswith("score_") and c not in ("score_naive", "score_ridge_ret")]
-        heads = ["종목코드", "종목명", "test 일수", "기간", "보유 수익", "상승일 비율"] + \
+        heads = ["종목코드", "종목명", "test 일수", "기간", "보유 수익", "상승 라벨 비율"] + \
                 [f"AUC {m}" for m in models]
         t.setColumnCount(len(heads))
         t.setHorizontalHeaderLabels(heads)
@@ -1361,6 +1392,9 @@ class PredictionWindow(QMainWindow):
             "participation": (a.participation.value, a.participation.setValue),
             "impact": (a.impact.value, a.impact.setValue),
             "max_positions": (a.max_positions.value, a.max_positions.setValue),
+            "horizon": (a.horizon.value, a.horizon.setValue),
+            "rebalance": (a.rebalance.text, a.rebalance.setText),
+            "band": (a.band.value, a.band.setValue),
             "out_dir": (a.out_dir.text, a.out_dir.setText),
         }
 
