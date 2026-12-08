@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 OHLCV = ["open", "high", "low", "close", "volume"]
+NON_PRICE_FILES = {"names.csv", "universe.csv", "suspensions.csv"}
 
 
 def _normalize(df, code):
@@ -39,7 +40,8 @@ def load_csv(path, code=None):
 
 def load_dir(directory, pattern="*.csv"):
     """폴더 안의 종목별 CSV 를 모두 읽어 하나의 패널로 합친다."""
-    files = sorted(Path(directory).glob(pattern))
+    # export_ohlcv.py 가 남기는 종목명 목록 등 가격 파일이 아닌 CSV 는 뺀다
+    files = sorted(f for f in Path(directory).glob(pattern) if f.name not in NON_PRICE_FILES)
     if not files:
         raise FileNotFoundError(f"{directory} 에 {pattern} 파일이 없습니다")
     return to_panel([load_csv(f) for f in files])
@@ -146,3 +148,67 @@ def make_synthetic(n_days=2500, codes=("A", "B", "C", "D", "E"), start="2015-01-
         }))
     market = pd.DataFrame({"date": dates, "mkt_close": 2500 * np.exp(np.cumsum(mkt))})
     return to_panel(frames), market
+
+
+# ---------------------------------------------------------------------------
+# 유니버스 (point-in-time)
+# ---------------------------------------------------------------------------
+def _read_intervals(path_or_df, start_cols, end_cols):
+    df = path_or_df if isinstance(path_or_df, pd.DataFrame) else \
+        pd.read_csv(path_or_df, dtype={"code": str})
+    df = df.rename(columns={c: c.strip().lower() for c in df.columns})
+    df["code"] = df["code"].astype(str).str.strip()
+    # Timestamp.min/max 는 numpy 단위 변환에서 넘칠 수 있어 넉넉한 고정 경계를 쓴다
+    lo = pd.Series(pd.Timestamp("1900-01-01"), index=df.index)
+    hi = pd.Series(pd.Timestamp("2200-12-31"), index=df.index)
+    for c in start_cols:
+        if c in df:
+            v = pd.to_datetime(df[c], errors="coerce")
+            lo = lo.where(v.isna() | (v <= lo), v)
+    for c in end_cols:
+        if c in df:
+            v = pd.to_datetime(df[c], errors="coerce")
+            hi = hi.where(v.isna() | (v >= hi), v)
+    return pd.DataFrame({"code": df["code"], "start": lo, "end": hi})
+
+
+def load_universe(path_or_df):
+    """
+    투자 가능 유니버스. 열: code, listed_from, listed_to, universe_start, universe_end (빈칸 = 제한 없음)
+    한 종목이 지수에 빠졌다 다시 들어오면 여러 줄로 적는다.
+    유효 구간 = [max(listed_from, universe_start), min(listed_to, universe_end)]
+    """
+    return _read_intervals(path_or_df, ("listed_from", "universe_start"),
+                           ("listed_to", "universe_end"))
+
+
+def load_suspensions(path_or_df):
+    """거래정지 구간. 열: code, suspended_from, suspended_to (또는 start, end)"""
+    return _read_intervals(path_or_df, ("suspended_from", "start"), ("suspended_to", "end"))
+
+
+def in_intervals(panel, intervals):
+    """panel 행별로 (code, date) 가 intervals 의 어느 구간에 들어가는지 (bool 배열)"""
+    out = np.zeros(len(panel), bool)
+    if intervals is None or len(intervals) == 0:
+        return out
+    dates = panel["date"].to_numpy()
+    codes = panel["code"].to_numpy()
+    for _, r in intervals.iterrows():
+        m = codes == r["code"]
+        if m.any():
+            lo = pd.Timestamp(r["start"]).to_datetime64()
+            hi = pd.Timestamp(r["end"]).to_datetime64()
+            out |= m & (dates >= lo) & (dates <= hi)
+    return out
+
+
+def survivorship_warning(panel, universe=None):
+    """유니버스 정보 없이 모든 종목이 마지막 날까지 살아 있으면 생존편향 경고 문구를 돌려준다."""
+    if universe is not None:
+        return None
+    last = panel.groupby("code")["date"].max()
+    if (last == panel["date"].max()).all():
+        return ("모든 종목이 마지막 날까지 상장돼 있습니다. 상장폐지 종목과 당시 유니버스가 빠졌다면 "
+                "생존편향으로 성과가 부풀려집니다 (--universe 로 유니버스 파일 지정 권장).")
+    return None

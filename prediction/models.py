@@ -91,6 +91,22 @@ class NaiveMomentum:
         return _sigmoid(r / (v * np.sqrt(20) + 1e-9))
 
 
+class NaiveReversal:
+    """직전 5일 수익률의 반대 방향을 따르는 규칙 (학습 없음). 단순 평균회귀 기준선."""
+    name, kind, stochastic = "reversal", "prob", False
+
+    @staticmethod
+    def available():
+        return True
+
+    def fit(self, ds, tr, va):
+        return self
+
+    def predict(self, ds, idx):
+        r, v = ds.col("ret_5")[idx], ds.col("rv_20")[idx]
+        return _sigmoid(-r / (v * np.sqrt(5) + 1e-9))
+
+
 class LogisticModel:
     """L2 로지스틱 회귀 (Newton/IRLS, numpy 만 사용). 정규화 강도는 val logloss 로 고른다."""
     name, kind, stochastic = "logit", "prob", False
@@ -347,7 +363,10 @@ class HARVol:
         return np.exp(self._design(ds, idx) @ self.w + self.s2 / 2)
 
 
-DIRECTION_MODELS = {m.name: m for m in (NaiveBaseRate, NaiveMomentum, LogisticModel,
+DIRECTION_MODELS = {m.name: m for m in (NaiveBaseRate, NaiveMomentum, NaiveReversal, LogisticModel,
                                         LightGBMModel, GRUModel)}
 RETURN_MODELS = {RidgeReturn.name: RidgeReturn}
 VOL_MODELS = {m.name: m for m in (NaiveVol, HARVol)}
+
+# 학습하지 않는 규칙 기준선 — 앙상블에서 뺀다
+BASELINE_MODELS = ("naive", "momentum", "reversal")

@@ -1,10 +1,14 @@
 """
-Walk-forward 파이프라인
+Walk-forward 파이프라인 (nested: 선택은 validation, 평가는 손대지 않은 test)
 
 각 fold 마다
-  1. train 으로 모델 학습, val 로 정규화 강도·조기종료·매수 임계값 결정
-  2. test 구간 예측 (out-of-sample)
-그리고 모든 test 구간을 이어 붙여 모델별로 비용 차감 백테스트를 한다.
+  1. train 으로 모델 학습, val 로 정규화 강도·조기종료를 정한다
+  2. val 예측으로 모델별 매수 임계값을 정하고, val Sharpe(비용 차감)가 가장 높은 모델을 고른다
+  3. 고른 모델·임계값을 그대로 test 구간에 적용한다
+test 결과는 어떤 선택에도 쓰지 않는다. 'selected' 행이 이렇게 만든 전략의 성과이고,
+모델별 test 성과는 참고용이다 (그중 가장 좋은 것을 고르면 다시 과최적화가 된다).
+
+체결: 기본은 t일 종가 신호 → t+1일 시가 체결 (targets.py 참고)
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,13 +17,17 @@ import numpy as np
 import pandas as pd
 
 from . import models as M
-from .backtest import BacktestConfig, CostModel, cost_sensitivity, run_backtest, select_threshold
-from .data import align_events
+from .backtest import (COST_SCENARIOS, BacktestConfig, CostModel, cost_sensitivity,
+                       run_backtest, select_threshold)
+from .data import align_events, in_intervals, survivorship_warning
 from .features import add_cross_section_features, add_market_features, build_features
-from .metrics import (calibration_table, classification_metrics, rank_ic,
-                      regression_metrics, vol_metrics)
+from .metrics import (calibration_table, classification_metrics, concentration, deflated_sharpe,
+                      market_regimes, monthly_table, pbo_cscv, period_returns, rank_ic,
+                      regime_table, regression_metrics, strategy_metrics, vol_metrics)
 from .splits import walk_forward
-from .targets import HORIZON, build_targets
+from .targets import HORIZON, build_execution, build_targets
+
+EXEC_COLS = ["can_buy", "can_sell", "adv", "investable"]
 
 
 @dataclass
@@ -28,14 +36,17 @@ class PipelineConfig:
     first_train_year: int = None
     mode: str = "expanding"
     train_window: int = 6
-    models: tuple = ("naive", "momentum", "logit", "lgbm", "gru")
+    models: tuple = ("naive", "momentum", "reversal", "logit", "lgbm", "gru")
     seeds: tuple = (0, 1, 2)
     label_cost: float = None          # None → 왕복 거래비용
+    execution: str = "open"           # "open" = 다음날 시가 체결, "close" = 같은 봉 종가 체결(비교용)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     quantile_grid: tuple = (0.5, 0.6, 0.7, 0.8, 0.9)
+    n_prior_trials: int = 0           # 같은 결과 폴더에서 이전에 돌린 횟수 → Deflated Sharpe 보정
 
 
-def build_dataset(panel, market=None, events=None, label_cost=0.0):
+def build_dataset(panel, market=None, events=None, label_cost=0.0, execution="open",
+                  universe=None, suspensions=None):
     feats = build_features(panel)
     if market is not None:
         feats = add_market_features(panel, feats, market)
@@ -43,10 +54,13 @@ def build_dataset(panel, market=None, events=None, label_cost=0.0):
         feats = add_cross_section_features(panel, feats)
     if events is not None:
         feats = pd.concat([feats, align_events(panel, events)], axis=1)
-    tg = build_targets(panel, label_cost)
+    tg = build_targets(panel, label_cost, execution)
+    ex = build_execution(panel, execution, halted=in_intervals(panel, suspensions))
+    ex["investable"] = in_intervals(panel, universe) if universe is not None else True
     feats = feats.replace([np.inf, -np.inf], np.nan)
     keep = feats.notna().all(axis=1).to_numpy()
-    meta = panel.loc[keep, ["date", "code"]].reset_index(drop=True)
+    meta = pd.concat([panel.loc[keep, ["date", "code"]], ex.loc[keep, EXEC_COLS]], axis=1)
+    meta = meta.reset_index(drop=True)
     tg = tg.loc[keep].reset_index(drop=True)
     ds = M.Dataset(
         X=feats.loc[keep].to_numpy(dtype=float), feature_names=list(feats.columns),
@@ -74,22 +88,40 @@ def _fit_predict(cls, ds, fold, seeds):
 
 
 def _signal_frame(meta, idx, score, ds, vol_hat):
-    return pd.DataFrame({"date": meta["date"].to_numpy()[idx], "code": meta["code"].to_numpy()[idx],
-                         "score": score, "fwd_ret_1": ds.y_ret[idx], "vol_hat": vol_hat})
+    f = meta.iloc[idx][["date", "code"] + EXEC_COLS].reset_index(drop=True)
+    f["score"] = score
+    f["fwd_ret_1"] = ds.y_ret[idx]
+    f["vol_hat"] = vol_hat
+    return f
 
 
-def run(panel, cfg=None, market=None, events=None, log=print):
+def _market_daily(market, dates, execution):
+    """시장 ETF 보유 수익률 (종가 기준). open 체결이면 하루 늦춰 보유 구간에 맞춘다 (근사)."""
+    if market is None:
+        return None
+    m = market.set_index("date")["mkt_close"].sort_index()
+    r = m.pct_change().shift(-2 if execution == "open" else -1)
+    return r.reindex(pd.DatetimeIndex(dates)).fillna(0.0)
+
+
+def run(panel, cfg=None, market=None, events=None, universe=None, suspensions=None, log=print):
     cfg = cfg or PipelineConfig()
     c = cfg.backtest.cost
     label_cost = cfg.label_cost if cfg.label_cost is not None \
         else 2 * (c.fee + c.slippage) + c.tax
-    ds, meta = build_dataset(panel, market, events, label_cost)
+    ds, meta = build_dataset(panel, market, events, label_cost, cfg.execution, universe, suspensions)
     folds = walk_forward(ds.date, cfg.test_years, cfg.first_train_year, cfg.mode,
                          cfg.train_window, purge=HORIZON)
     if not folds:
         raise ValueError("유효한 fold 가 없습니다. test_years 와 데이터 기간을 확인하세요.")
+    exec_label = "t+1일 시가 체결" if cfg.execution == "open" else "t일 종가 체결(같은 봉, 비교용)"
     log(f"데이터: {len(ds.X):,}행, 종목 {meta['code'].nunique()}개, feature {len(ds.feature_names)}개, "
-        f"상승 라벨 기준 > {label_cost:.4f}")
+        f"상승 라벨 기준 > {label_cost:.4f}, {exec_label}")
+    warnings = []
+    w = survivorship_warning(panel, universe)
+    if w:
+        warnings.append(w)
+        log("경고: " + w)
 
     dir_models = [M.DIRECTION_MODELS[n] for n in cfg.models if n in M.DIRECTION_MODELS]
     skipped = [m.name for m in dir_models if not m.available()]
@@ -105,7 +137,7 @@ def run(panel, cfg=None, market=None, events=None, log=print):
             f"({len(fold.train_idx):,}) | val {fold.val_year} ({len(fold.val_idx):,}) | "
             f"test {fold.test_year} ({len(fold.test_idx):,})")
         te = fold.test_idx
-        frame = meta.iloc[te].copy()
+        frame = meta.iloc[te][["date", "code"]].copy()
         frame["fold"] = fold.name
         frame["fwd_ret_1"], frame["fwd_dir"], frame["fwd_vol_5"] = ds.y_ret[te], ds.y_dir[te], ds.y_vol[te]
 
@@ -143,7 +175,7 @@ def run(panel, cfg=None, market=None, events=None, log=print):
                 importances.setdefault(cls.name, []).append(last.importance(ds))
             elif hasattr(last, "coefficients"):
                 importances.setdefault(cls.name, []).append(last.coefficients(ds))
-        learned = [n for n in probs_test if n not in ("naive", "momentum")]
+        learned = [n for n in probs_test if n not in M.BASELINE_MODELS]
         if len(learned) >= 2:
             probs_val["ensemble"] = np.mean([probs_val[n] for n in learned], axis=0)
             probs_test["ensemble"] = np.mean([probs_test[n] for n in learned], axis=0)
@@ -163,41 +195,159 @@ def run(panel, cfg=None, market=None, events=None, log=print):
                 f"IC {row['ic_mean']:+.3f}")
         oos.append(frame)
 
-    # 백테스트: fold 마다 val 로 임계값을 정하고 test 에 적용
-    bt, bt_daily, thresholds = {}, {}, []
+    # ── 백테스트: fold 마다 val 로 임계값·모델을 고르고 test 에 그대로 적용 ──────────
+    bcfg = cfg.backtest.with_(threshold=0.0)
+    test_sigs, thresholds = {}, []
+    by_fold = {}
     for name, items in signals.items():
         parts = []
         for fold, pv, pt, vh_val, vh_test in items:
             val_sig = _signal_frame(meta, fold.val_idx, pv, ds, vh_val)
             if np.ptp(pv) < 1e-12:      # 상수 예측(naive) → 항상 보유 = buy & hold
                 th = -np.inf
+                val_sharpe = run_backtest(val_sig.assign(score=1.0), bcfg)["metrics"]["sharpe"]
             else:
                 grid = [float(np.quantile(pv, q)) for q in cfg.quantile_grid]
-                th = select_threshold(val_sig, cfg.backtest, grid)
-            thresholds.append({"fold": fold.name, "model": name, "threshold": th})
-            test_sig = _signal_frame(meta, fold.test_idx, pt - th, ds, vh_test)
-            parts.append(test_sig)
-        sig = pd.concat(parts, ignore_index=True)
-        bcfg = BacktestConfig(**{**cfg.backtest.__dict__, "threshold": 0.0})
+                th, val_sharpe = select_threshold(val_sig, cfg.backtest, grid)
+            thresholds.append({"fold": fold.name, "model": name, "threshold": th,
+                               "val_sharpe": val_sharpe})
+            ts = _signal_frame(meta, fold.test_idx, pt - th, ds, vh_test)
+            parts.append(ts)
+            by_fold.setdefault(fold.name, {})[name] = (val_sharpe, ts)
+        test_sigs[name] = pd.concat(parts, ignore_index=True)
+
+    selection, sel_parts = [], []
+    for fold in folds:
+        cands = by_fold[fold.name]
+        pick = max(cands, key=lambda n: cands[n][0])
+        selection.append({"fold": fold.name, "test_year": fold.test_year, "selected": pick,
+                          "val_sharpe": cands[pick][0]})
+        sel_parts.append(cands[pick][1])
+        log(f"[{fold.name}] val 기준 선택: {pick} (val Sharpe {cands[pick][0]:.2f})")
+    test_sigs = {"selected": pd.concat(sel_parts, ignore_index=True), **test_sigs}
+
+    bt, bt_daily, contribs = {}, {}, {}
+    for name, sig in test_sigs.items():
         res = run_backtest(sig, bcfg)
-        bt[name] = res["metrics"]
-        bt_daily[name] = res["daily"]
-        bt[name]["_sig"] = sig
+        bt[name], bt_daily[name], contribs[name] = res["metrics"], res["daily"], res["contrib"]
+    bench_daily = res["bench_daily"]
     benchmark = res["benchmark"]
+    dates = bench_daily.index
+    mkt_daily = _market_daily(market, dates, cfg.execution)
 
-    best = max((n for n in bt if n != "naive"), key=lambda n: bt[n]["sharpe"], default="naive")
-    bcfg = BacktestConfig(**{**cfg.backtest.__dict__, "threshold": 0.0})
-    sens = cost_sensitivity(bt[best].pop("_sig"), bcfg)
+    # 기준선 행: 현금, 동일가중 보유, 시장 ETF 보유 (모두 비용 미반영)
+    base = {"cash": pd.Series(0.0, index=dates), "equal_weight": bench_daily}
+    if mkt_daily is not None:
+        base["market"] = mkt_daily
+    for name, r in base.items():
+        bt[name] = strategy_metrics(r)
+        bt_daily[name] = pd.DataFrame({"gross": r, "cost": 0.0, "net": r, "turnover": 0.0,
+                                       "exposure": 0.0 if name == "cash" else 1.0})
     for n in bt:
-        bt[n].pop("_sig", None)
+        if n not in ("cash", "equal_weight"):
+            bt[n]["excess_cagr"] = bt[n]["cagr"] - benchmark["cagr"]
 
-    return Report(
+    sens = cost_sensitivity(test_sigs["selected"], bcfg)
+
+    # ── 검증: 연도·월·국면·집중도·과최적화 ─────────────────────────────────
+    sel_net = bt_daily["selected"]["net"]
+    yearly = pd.DataFrame({n: period_returns(bt_daily[n]["net"], "Y")
+                           for n in ["selected", *signals, *base]}).T
+    # 국면은 그날까지 실현된 시장 수익으로만 판정한다. 보유 수익 시계열은 앞으로 당겨져 있으므로
+    # (open 체결: t+1→t+2) 그만큼 뒤로 밀어 과거 수익으로 바꾼다.
+    lag = 2 if cfg.execution == "open" else 1
+    regimes = market_regimes((mkt_daily if mkt_daily is not None else bench_daily).shift(lag))
+    reg_tab = regime_table({"selected": sel_net, "equal_weight": bench_daily,
+                            **({"market": mkt_daily} if mkt_daily is not None else {})}, regimes)
+    conc = concentration(contribs["selected"], sel_net)
+    cand_names = list(signals)
+    cand_daily = pd.DataFrame({n: bt_daily[n]["net"] for n in cand_names})
+    trial_sr = [r.mean() / r.std(ddof=1) for _, r in cand_daily.items() if r.std(ddof=1) > 0]
+    # 임계값 격자는 서로 강하게 상관돼 독립 시험으로 세지 않는다
+    n_trials = len(cand_names) + cfg.n_prior_trials
+    dsr = deflated_sharpe(sel_net, trial_sr, n_trials)
+    pbo = pbo_cscv(cand_daily)
+
+    rep = Report(
         fold_metrics=pd.DataFrame(fold_rows), ret_metrics=pd.DataFrame(ret_rows),
         vol_metrics=pd.DataFrame(vol_rows), seed_metrics=pd.DataFrame(seed_rows),
         backtest=pd.DataFrame(bt).T, benchmark=benchmark, backtest_daily=bt_daily,
-        thresholds=pd.DataFrame(thresholds), cost_sensitivity=sens, best_model=best,
+        thresholds=pd.DataFrame(thresholds), cost_sensitivity=sens, best_model="selected",
         predictions=pd.concat(oos, ignore_index=True), importances=importances,
-        feature_names=ds.feature_names)
+        feature_names=ds.feature_names, selection=pd.DataFrame(selection), yearly=yearly,
+        monthly=monthly_table(sel_net), regimes=reg_tab, concentration=conc, dsr=dsr, pbo=pbo,
+        warnings=warnings, execution=cfg.execution, universe_given=universe is not None)
+    rep.promotion = promotion_checklist(rep)
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# 실거래 승격 기준
+# ---------------------------------------------------------------------------
+def promotion_checklist(rep):
+    """
+    사전에 정한 기준. 하나라도 통과하지 못하면 paper trading 으로 넘어가지 않는다.
+    Sharpe·CAGR 의 보편적 합격선은 없으므로 기준선 대비 비교와 안정성 위주로 본다.
+    """
+    bt = rep.backtest
+    s = bt.loc["selected"]
+    ew = bt.loc["equal_weight"]
+    sens = rep.cost_sensitivity.set_index("cost_x")
+    years = rep.yearly.loc["selected"].dropna()
+    rows = []
+
+    def add(name, value, rule, ok):
+        res = "확인 필요" if ok is None else ("통과" if bool(ok) else "미통과")
+        rows.append({"criterion": name, "value": value, "rule": rule, "result": res})
+
+    add("체결 시점", "t+1일 시가" if rep.execution == "open" else "t일 종가(같은 봉)",
+        "다음날 시가 체결로 검증", rep.execution == "open")
+    add("유니버스", "지정함" if rep.universe_given else "지정 안 함",
+        "상장폐지·당시 구성종목 포함 (point-in-time)", True if rep.universe_given else None)
+    add("test 순수익", f"{s['total_return']:+.2%}", "> 0 (비용 차감, val 로만 선택)",
+        s["total_return"] > 0)
+    add("기준선 대비", f"Sharpe {s['sharpe']:.2f} / 동일가중 {ew['sharpe']:.2f}",
+        "동일가중 보유보다 Sharpe 높음", s["sharpe"] > ew["sharpe"])
+    for k in (1.5, 2):
+        if k in sens.index:
+            v = sens.loc[k, "cagr"]
+            add(f"비용 {k:g}배", f"CAGR {v:+.2%}", "> 0", v > 0)
+    add("연도별 성과", f"{(years > 0).sum()}/{len(years)}년 양수", "모든 test 연도 양수",
+        len(years) > 0 and bool((years > 0).all()))
+    reg = rep.regimes
+    if len(reg):
+        r = reg[reg["strategy"] == "selected"]
+        worst = r["worst_day"].min() if len(r) else float("nan")
+        add("시장국면", ", ".join(f"{x.regime} {x.ann_return:+.1%}" for x in r.itertuples()),
+            "하락장 연환산 손실이 동일가중보다 작음",
+            _regime_ok(reg) if len(r) else None)
+    c = rep.concentration
+    add("종목 집중도", f"상위 2종목 {c['top2_code_share']:.0%} ({c['top_codes']})",
+        "상위 2종목 기여 < 60%",
+        None if pd.isna(c["top2_code_share"]) else c["top2_code_share"] < 0.6)
+    add("월 집중도", "-" if pd.isna(c["top_month_share"]) else f"최고 한 달 {c['top_month_share']:.0%}",
+        "최고 한 달 < 전체 월수익 합의 30%",
+        None if pd.isna(c["top_month_share"]) else c["top_month_share"] < 0.3)
+    add("MDD", f"{s['mdd']:.1%} / 동일가중 {ew['mdd']:.1%}",
+        "동일가중보다 MDD 작거나 Sharpe 높음", s["mdd"] > ew["mdd"] or s["sharpe"] > ew["sharpe"])
+    d = rep.dsr
+    add("Deflated Sharpe", "-" if pd.isna(d["dsr"]) else
+        f"{d['dsr']:.2f} (시험 {d['n_trials']}회, 우연 기대 Sharpe {d['sr0_ann']:.2f})",
+        "≥ 0.95", None if pd.isna(d["dsr"]) else d["dsr"] >= 0.95)
+    add("PBO", "-" if pd.isna(rep.pbo) else f"{rep.pbo:.2f}", "< 0.5 (모델 선택이 의미 있음)",
+        None if pd.isna(rep.pbo) else rep.pbo < 0.5)
+    add("paper trading", "-", "신호 시각·체결·슬리피지가 백테스트와 허용 범위 이내", None)
+    return pd.DataFrame(rows)
+
+
+def _regime_ok(reg):
+    def ann(strat, regime):
+        x = reg[(reg["strategy"] == strat) & (reg["regime"] == regime)]["ann_return"]
+        return float(x.iloc[0]) if len(x) else None
+    s, b = ann("selected", "하락장"), ann("equal_weight", "하락장")
+    if s is None or b is None:
+        return None
+    return s > b
 
 
 @dataclass
@@ -215,6 +365,17 @@ class Report:
     predictions: pd.DataFrame
     importances: dict
     feature_names: list
+    selection: pd.DataFrame = None
+    yearly: pd.DataFrame = None
+    monthly: pd.DataFrame = None
+    regimes: pd.DataFrame = None
+    concentration: dict = None
+    dsr: dict = None
+    pbo: float = float("nan")
+    warnings: list = field(default_factory=list)
+    execution: str = "open"
+    universe_given: bool = False
+    promotion: pd.DataFrame = None
 
     def calibration(self, model):
         p = self.predictions.dropna(subset=["fwd_dir"])
@@ -222,12 +383,29 @@ class Report:
 
     def text(self):
         fmt = lambda x: f"{x:.4f}" if isinstance(x, float) else str(x)  # noqa: E731
+        pct = lambda x: "-" if pd.isna(x) else f"{x:+.1%}"  # noqa: E731
         L = []
-        L.append("═══ 1. 상승확률 예측 (out-of-sample, fold 평균) ═══")
+        exec_label = "t일 종가 신호 → t+1일 시가 체결" if self.execution == "open" \
+            else "t일 종가 신호 → t일 종가 체결 (같은 봉, 실제로는 불가능 — 비교용)"
+        L.append(f"체결 가정: {exec_label}")
+        for w in self.warnings:
+            L.append(f"경고: {w}")
+
+        L.append("\n═══ 0. 실거래 승격 기준 (val 로 고른 전략 'selected' 기준) ═══")
+        if self.promotion is not None:
+            for r in self.promotion.itertuples():
+                L.append(f"  [{r.result:^5s}] {r.criterion}: {r.value}   (기준: {r.rule})")
+            n_fail = (self.promotion["result"] == "미통과").sum()
+            L.append(f"  → 미통과 {n_fail}개. 미통과가 하나라도 있으면 paper trading 으로 넘어가지 않는다.")
+
+        L.append("\n═══ 1. 상승확률 예측 (out-of-sample, fold 평균) ═══")
         cols = ["auc", "accuracy", "f1", "brier", "logloss", "ic_mean", "ic_t"]
         L.append(self.fold_metrics.groupby("model", sort=False)[cols].mean()
                  .to_string(float_format=fmt))
         L.append("\nAUC 0.5 = 무작위. naive 대비 brier/logloss 가 낮아야 정보가 있는 것이다.")
+        ic = self.fold_metrics.pivot(index="model", columns="fold", values="ic_mean")
+        L.append("\n── fold 별 rank IC (안정성) ──")
+        L.append(ic.to_string(float_format=fmt))
         if len(self.seed_metrics):
             L.append("\n── seed 별 AUC (재현성) ──")
             L.append(self.seed_metrics.to_string(index=False, float_format=fmt))
@@ -241,19 +419,45 @@ class Report:
                  .mean().to_string(float_format=fmt))
         L.append("coverage90 은 ±1.645σ 구간이 다음날 수익률을 담은 비율 (목표 0.90).")
 
-        L.append("\n═══ 4. 비용 차감 백테스트 (test 구간 연결) ═══")
-        cols = ["cagr", "sharpe", "sortino", "mdd", "ann_vol", "exposure", "hit_ratio",
-                "turnover_ann", "breakeven_cost_bps", "excess_cagr"]
+        L.append("\n═══ 4. 모델 선택 (validation 기준, test 는 보지 않음) ═══")
+        if self.selection is not None:
+            L.append(self.selection.to_string(index=False, float_format=fmt))
+            freq = self.selection["selected"].value_counts()
+            L.append("선택 빈도: " + ", ".join(f"{k} {v}회" for k, v in freq.items()))
+
+        L.append("\n═══ 5. 비용 차감 백테스트 (test 구간 연결) ═══")
+        cols = ["cagr", "sharpe", "sortino", "mdd", "calmar", "max_dd_days", "ann_vol", "exposure",
+                "hit_ratio", "payoff", "expectancy_bps", "turnover_ann", "breakeven_cost_bps",
+                "excess_cagr"]
         L.append(self.backtest[[c for c in cols if c in self.backtest]].astype(float)
                  .to_string(float_format=fmt))
-        b = self.benchmark
-        L.append(f"동일가중 보유(비용 미반영): CAGR {b['cagr']:.2%}  Sharpe {b['sharpe']:.2f}  "
-                 f"MDD {b['mdd']:.2%}")
-        L.append("naive = 항상 보유(변동성 기준 비중). breakeven_cost_bps = 순수익이 0 이 되는 "
-                 "일방향 평균 비용.")
+        L.append("selected = fold 마다 val 로 고른 모델의 test 성과 (이 행만 '검증된' 성과다).\n"
+                 "나머지 모델 행은 참고용이다. 그중 가장 좋은 것을 고르면 test 로 선택한 셈이 된다.\n"
+                 "cash = 현금, equal_weight = 투자 가능 종목 동일가중 보유, market = 시장 ETF 보유 "
+                 "(셋 다 비용 미반영). max_dd_days = 가장 긴 손실 기간(거래일).")
 
-        L.append(f"\n── 거래비용 민감도: {self.best_model} ──")
+        L.append("\n── 거래비용 시나리오: selected ──")
         L.append(self.cost_sensitivity.to_string(index=False, float_format=fmt))
+        L.append("비용 = 수수료·거래세·스프레드·시장충격. 2배에서 무너지면 실거래 안정성이 낮다.")
+
+        if self.yearly is not None:
+            L.append("\n═══ 6. 연도별 수익률 ═══")
+            L.append(self.yearly.apply(lambda col: col.map(pct)).to_string())
+        if self.monthly is not None and len(self.monthly):
+            L.append("\n── 월별 수익률: selected ──")
+            L.append(self.monthly.apply(lambda col: col.map(pct)).to_string())
+        if self.regimes is not None and len(self.regimes):
+            L.append("\n── 시장국면별 (직전 60일 시장 수익 ±5% 기준) ──")
+            L.append(self.regimes.to_string(index=False, float_format=fmt))
+        if self.concentration:
+            c = self.concentration
+            L.append(f"\n집중도: 상위 2종목({c['top_codes']}) 기여 {c['top2_code_share']:.0%}, "
+                     f"최고 한 달 비중 {c['top_month_share']:.0%}")
+        if self.dsr:
+            d = self.dsr
+            L.append(f"Deflated Sharpe {d['dsr']:.2f} — 시험 {d['n_trials']}회 기준 우연히 나올 "
+                     f"최대 Sharpe {d['sr0_ann']:.2f}, 실제 {d['sr_ann']:.2f}")
+        L.append(f"PBO {self.pbo:.2f} — val 1등 모델이 이후 중앙값 아래로 떨어질 확률 (0.5 이상이면 선택이 무의미)")
 
         for name, imps in self.importances.items():
             agg = {}
@@ -267,6 +471,8 @@ class Report:
     def save(self, out_dir):
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
+        for old in out.glob("backtest_daily_*.csv"):     # 이전 실행의 모델 파일이 섞이지 않게
+            old.unlink()
         self.predictions.to_csv(out / "predictions.csv", index=False)
         self.fold_metrics.to_csv(out / "fold_metrics.csv", index=False)
         self.vol_metrics.to_csv(out / "vol_metrics.csv", index=False)
@@ -274,7 +480,37 @@ class Report:
         self.backtest.to_csv(out / "backtest_summary.csv")
         self.thresholds.to_csv(out / "thresholds.csv", index=False)
         self.cost_sensitivity.to_csv(out / "cost_sensitivity.csv", index=False)
+        if self.selection is not None:
+            self.selection.to_csv(out / "selection.csv", index=False)
+        if self.yearly is not None:
+            self.yearly.to_csv(out / "yearly_returns.csv")
+        if self.monthly is not None:
+            self.monthly.to_csv(out / "monthly_returns.csv")
+        if self.regimes is not None:
+            self.regimes.to_csv(out / "regimes.csv", index=False)
+        if self.promotion is not None:
+            self.promotion.to_csv(out / "promotion.csv", index=False)
         for name, d in self.backtest_daily.items():
             d.to_csv(out / f"backtest_daily_{name}.csv")
         (out / "report.txt").write_text(self.text(), encoding="utf-8")
+        self._log_trial(out)
         return out
+
+    def _log_trial(self, out):
+        """시험 횟수 기록 — 다음 실행의 Deflated Sharpe 가 이 횟수만큼 더 엄격해진다."""
+        s = self.backtest.loc["selected"]
+        row = pd.DataFrame([{"run_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                             "execution": self.execution, "sharpe": s["sharpe"],
+                             "cagr": s["cagr"], "dsr": (self.dsr or {}).get("dsr")}])
+        f = out / "trials.csv"
+        row.to_csv(f, mode="a", header=not f.exists(), index=False)
+
+
+def count_trials(out_dir):
+    f = Path(out_dir) / "trials.csv"
+    if not f.is_file():
+        return 0
+    try:
+        return len(pd.read_csv(f))
+    except Exception:  # noqa: BLE001
+        return 0

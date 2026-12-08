@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -45,7 +45,7 @@ BUILTIN_NAMES = {
 }
 NAMES_FILE = "names.csv"   # export_ohlcv.py 가 저장 폴더에 남기는 code,name 목록
 CODE_RE = re.compile(r"\d[0-9A-Z]{5}")   # 005930, 0000J0 같은 6자리 종목코드
-MODELS = [("naive", "Naive (항상 보유)"), ("momentum", "모멘텀"),
+MODELS = [("naive", "Naive (항상 보유)"), ("momentum", "모멘텀"), ("reversal", "평균회귀"),
           ("logit", "로지스틱"), ("lgbm", "LightGBM"), ("gru", "GRU")]
 MODEL_DEPS = {"lgbm": "lightgbm", "gru": "torch"}
 
@@ -243,10 +243,16 @@ def _make_table(headers):
 
 def _split_panels(root, left, right, left_width):
     """왼쪽 설정·오른쪽 결과 패널을 마우스로 폭을 바꿀 수 있는 splitter 로 묶는다."""
-    lw, rw = QWidget(), QWidget()
-    lw.setLayout(left)
+    inner, rw = QWidget(), QWidget()
+    inner.setLayout(left)
     rw.setLayout(right)
-    lw.setMinimumWidth(left.sizeHint().width())
+    # 설정 항목이 창 높이보다 많으면 세로 스크롤
+    lw = QScrollArea()
+    lw.setWidget(inner)
+    lw.setWidgetResizable(True)
+    lw.setFrameShape(QScrollArea.NoFrame)
+    lw.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    lw.setMinimumWidth(left.sizeHint().width() + lw.verticalScrollBar().sizeHint().width() + 4)
     sp = QSplitter(Qt.Horizontal)
     sp.addWidget(lw)
     sp.addWidget(rw)
@@ -606,6 +612,17 @@ class AnalysisTab(QWidget):
         self.events_csv.setToolTip("선택 사항. 뉴스·공시 점수 CSV (열: code, published_at, 점수…)\n"
                                    "15:30 이후 발표분은 다음 거래일 feature 로 넣는다")
         df_.addRow("뉴스·공시 (선택)", self.events_csv)
+        self.universe_csv = PathEdit("", mode="file", filt="CSV (*.csv)")
+        self.universe_csv.edit.setPlaceholderText("없으면 생존편향 경고")
+        self.universe_csv.setToolTip("선택 사항. 날짜별 투자 가능 종목 (point-in-time)\n"
+                                     "열: code, listed_from, listed_to, universe_start, universe_end\n"
+                                     "구간 밖 날짜에는 사지 않고, 보유 중이면 판다")
+        df_.addRow("유니버스 (선택)", self.universe_csv)
+        self.susp_csv = PathEdit("", mode="file", filt="CSV (*.csv)")
+        self.susp_csv.edit.setPlaceholderText("거래량 0 인 날은 자동 판정")
+        self.susp_csv.setToolTip("선택 사항. 거래정지 구간 (열: code, suspended_from, suspended_to)\n"
+                                 "정지일에는 사고팔 수 없다")
+        df_.addRow("거래정지 (선택)", self.susp_csv)
         left.addWidget(dbox)
 
         vbox = QGroupBox("검증 기간 (walk-forward)")
@@ -680,6 +697,36 @@ class AnalysisTab(QWidget):
         self.max_weight = self._pct_spin(30, 5, maximum=100)
         cf.addRow("종목당 최대 비중 (%)", self.max_weight)
         left.addWidget(cbox)
+
+        xbox = QGroupBox("체결·유동성")
+        xf = QFormLayout(xbox)
+        self.execution = QComboBox()
+        self.execution.addItem("다음날 시가 체결 (권장)", "open")
+        self.execution.addItem("당일 종가 체결 (비교용)", "close")
+        self.execution.setToolTip("t일 종가까지의 정보로 신호를 만들고 언제 체결하는지.\n"
+                                  "당일 종가 체결은 같은 봉 정보로 같은 봉에 사는 가정이라 실제로는 불가능하다")
+        xf.addRow("체결 시점", self.execution)
+        self.capital = QDoubleSpinBox()
+        self.capital.setRange(0.1, 10000)
+        self.capital.setDecimals(1)
+        self.capital.setValue(1.0)
+        self.capital.setSuffix(" 억원")
+        self.capital.setToolTip("주문 비율 상한과 시장충격 비용 계산에 쓴다")
+        xf.addRow("운용 자산", self.capital)
+        self.participation = self._pct_spin(5, 1, maximum=100)
+        self.participation.setToolTip("종목별 주문금액이 20일 평균 거래대금의 이 비율을 넘지 않게 한다")
+        xf.addRow("거래대금 대비 주문 상한 (%)", self.participation)
+        self.impact = QDoubleSpinBox()
+        self.impact.setRange(0, 5)
+        self.impact.setSingleStep(0.1)
+        self.impact.setValue(0.5)
+        self.impact.setToolTip("시장충격 = 계수 × 변동성 × √(주문금액 / 평균 거래대금). 0 이면 끔")
+        xf.addRow("시장충격 계수", self.impact)
+        self.max_positions = QSpinBox()
+        self.max_positions.setRange(0, 500)
+        self.max_positions.setSpecialValueText("제한 없음")
+        xf.addRow("최대 보유 종목 수", self.max_positions)
+        left.addWidget(xbox)
         left.addStretch()
 
         right = QVBoxLayout()
@@ -785,6 +832,11 @@ class AnalysisTab(QWidget):
                 "--slippage", f"{self.slip.value() / 100:.6f}",
                 "--sizing", self.sizing.currentData(),
                 "--max-weight", f"{self.max_weight.value() / 100:.4f}",
+                "--execution", self.execution.currentData(),
+                "--capital", f"{self.capital.value() * 1e8:.0f}",
+                "--max-participation", f"{self.participation.value() / 100:.4f}",
+                "--impact", f"{self.impact.value():.3f}",
+                "--max-positions", str(self.max_positions.value()),
                 "--out", self.out_dir.text()]
         return models, args
 
@@ -821,6 +873,9 @@ class AnalysisTab(QWidget):
             ev = self.events_csv.text()
             if ev:
                 args += ["--events", ev]
+            for flag, w in (("--universe", self.universe_csv), ("--suspensions", self.susp_csv)):
+                if w.text():
+                    args += [flag, w.text()]
             if self.first_train.value():
                 args += ["--first-train-year", str(self.first_train.value())]
             args += common
@@ -853,10 +908,13 @@ class AnalysisTab(QWidget):
 # 3. 결과 탭
 # ---------------------------------------------------------------------------
 PCT_COLS = {"cagr", "mdd", "ann_vol", "exposure", "hit_ratio", "excess_cagr", "total_return"}
-BT_COLS = [("cagr", "CAGR"), ("sharpe", "Sharpe"), ("sortino", "Sortino"), ("mdd", "MDD"),
-           ("ann_vol", "연변동성"), ("exposure", "평균 투자비중"), ("hit_ratio", "적중률"),
-           ("turnover_ann", "연 회전율"), ("breakeven_cost_bps", "손익분기 비용(bps)"),
-           ("excess_cagr", "초과 CAGR")]
+BT_COLS = [("cagr", "CAGR"), ("sharpe", "Sharpe"), ("mdd", "MDD"), ("calmar", "Calmar"),
+           ("max_dd_days", "최장 손실(일)"), ("exposure", "평균 투자비중"), ("hit_ratio", "승률"),
+           ("payoff", "손익비"), ("turnover_ann", "연 회전율"),
+           ("breakeven_cost_bps", "손익분기 비용(bps)"), ("excess_cagr", "초과 CAGR")]
+ROW_LABELS = {"selected": "선택 전략", "cash": "현금", "equal_weight": "동일가중 보유",
+              "market": "시장 ETF 보유"}
+BASE_ROWS = ("cash", "equal_weight", "market")
 
 
 def _fmt(col, v):
@@ -866,6 +924,8 @@ def _fmt(col, v):
         return f"{v:+.2%}" if col in ("cagr", "excess_cagr", "total_return") else f"{v:.2%}"
     if col in ("turnover_ann", "breakeven_cost_bps"):
         return f"{v:,.1f}"
+    if col == "max_dd_days":
+        return f"{v:,.0f}"
     return f"{v:.3f}"
 
 
@@ -897,7 +957,8 @@ class ResultsTab(QWidget):
         # 요약
         w = QWidget()
         v = QVBoxLayout(w)
-        v.addWidget(QLabel("비용 차감 백테스트 (test 구간 연결)"))
+        v.addWidget(QLabel("비용 차감 백테스트 (test 구간 연결) — 굵은 '선택 전략'(fold 마다 val 로 고른 모델)만 "
+                           "검증된 성과, 모델별 행은 참고용 (test 로 고르면 과최적화)"))
         self.bt_table = _make_table(["모델"] + [h for _, h in BT_COLS])
         v.addWidget(self.bt_table, 1)
         split = QSplitter(Qt.Horizontal)
@@ -923,6 +984,43 @@ class ResultsTab(QWidget):
         self.chart_l = QVBoxLayout(self.chart_w)
         self.canvas = None
         self.sub.addTab(self.chart_w, "누적수익")
+
+        # 승격 기준
+        w4 = QWidget()
+        v4 = QVBoxLayout(w4)
+        lab4 = QLabel("실거래 승격 기준. 미통과가 하나라도 있으면 paper trading 으로 넘어가지 않는다. "
+                      "'확인 필요'는 자동 판정할 수 없는 항목이다.")
+        lab4.setWordWrap(True)
+        lab4.setStyleSheet(f"color:{C_DIM};")
+        v4.addWidget(lab4)
+        self.promo_table = _make_table(["결과", "항목", "값", "기준"])
+        hh = self.promo_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        v4.addWidget(self.promo_table, 3)
+        split2 = QSplitter(Qt.Horizontal)
+        sw = QWidget()
+        sv = QVBoxLayout(sw)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.addWidget(QLabel("fold 별 모델 선택 (validation 기준)"))
+        self.sel_table = _make_table(["test 연도", "선택 모델", "val Sharpe"])
+        sv.addWidget(self.sel_table)
+        yw = QWidget()
+        yv = QVBoxLayout(yw)
+        yv.setContentsMargins(0, 0, 0, 0)
+        yv.addWidget(QLabel("연도별 수익률"))
+        self.year_table = _make_table(["전략"])
+        yv.addWidget(self.year_table)
+        rw_ = QWidget()
+        rv = QVBoxLayout(rw_)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(QLabel("시장국면별 연환산 수익 (직전 60일 시장 ±5%)"))
+        self.regime_table = _make_table(["전략", "상승장", "횡보장", "하락장"])
+        rv.addWidget(self.regime_table)
+        for x in (sw, yw, rw_):
+            split2.addWidget(x)
+        v4.addWidget(split2, 2)
+        self.sub.addTab(w4, "승격 기준")
 
         # 종목별
         w3 = QWidget()
@@ -964,19 +1062,25 @@ class ResultsTab(QWidget):
             self.summary.setText(f"결과가 없습니다: {p}")
             return
         bt = pd.read_csv(p, index_col=0)
-        best = bt.drop(index="naive", errors="ignore")["sharpe"].idxmax() \
-            if len(bt.drop(index="naive", errors="ignore")) else None
-        naive_sharpe = bt.loc["naive", "sharpe"] if "naive" in bt.index else None
+        if "selected" in bt.index:
+            best = "selected"
+        else:   # 이전 형식 결과 (val 선택 이전 버전)
+            rest = bt.drop(index="naive", errors="ignore")
+            best = rest["sharpe"].idxmax() if len(rest) else None
+        ref = "equal_weight" if "equal_weight" in bt.index else "naive"
+        ref_sharpe = bt.loc[ref, "sharpe"] if ref in bt.index else None
 
         self.bt_table.setRowCount(len(bt))
         for i, (name, row) in enumerate(bt.iterrows()):
-            self.bt_table.setItem(i, 0, _num_item(name, Qt.AlignCenter, bold=name == best))
+            self.bt_table.setItem(i, 0, _num_item(ROW_LABELS.get(name, name), Qt.AlignCenter,
+                                                  color=C_DIM if name in BASE_ROWS else None,
+                                                  bold=name == best))
             for j, (col, _) in enumerate(BT_COLS, 1):
                 v = row.get(col, float("nan"))
                 color = None
-                if col == "sharpe" and naive_sharpe is not None and name != "naive":
-                    # naive(항상 보유)보다 나으면 초록, 못하면 흐리게
-                    color = C_GREEN if v > naive_sharpe else C_DIM
+                if col == "sharpe" and ref_sharpe is not None and name not in (ref, "cash"):
+                    # 기준선(동일가중 보유)보다 나으면 초록, 못하면 흐리게
+                    color = C_GREEN if v > ref_sharpe else C_DIM
                 elif col in ("cagr", "excess_cagr") and not pd.isna(v):
                     color = C_RED if v > 0 else C_ACCENT   # 한국식: 수익 빨강, 손실 파랑
                 self.bt_table.setItem(i, j, _num_item(_fmt(col, v), color=color, bold=name == best))
@@ -1004,8 +1108,8 @@ class ResultsTab(QWidget):
         cs = self._path("cost_sensitivity.csv")
         if cs.is_file():
             c = pd.read_csv(cs)
-            self.cost_label.setText(f"Sharpe 가 가장 높은 모델({best}) 기준. "
-                                    "비용 배수 1 = 현재 설정한 수수료·세금·슬리피지")
+            self.cost_label.setText(f"{ROW_LABELS.get(best, best)} 기준. 비용 = 수수료·거래세·스프레드·"
+                                    "시장충격, 배수 1 = 현재 설정. 2배에서 무너지면 실거래 안정성이 낮다")
             self.cost_table.setRowCount(len(c))
             for i, r in c.iterrows():
                 self.cost_table.setItem(i, 0, _num_item(f"{r['cost_x']:g}배", Qt.AlignCenter))
@@ -1015,22 +1119,78 @@ class ResultsTab(QWidget):
                 self.cost_table.setItem(i, 3, _num_item(f"{r['mdd']:.2%}"))
 
         self._load_stocks()
+        promo = self._load_promotion(bt)
 
         rp = self._path("report.txt")
         self.report.setPlainText(rp.read_text(encoding="utf-8") if rp.is_file() else "")
-        bench = re.search(r"동일가중 보유.*", self.report.toPlainText())
+        text = self.report.toPlainText()
 
         msg = [f"불러온 결과: {self._path('')}"]
-        if best is not None and naive_sharpe is not None:
-            bs = bt.loc[best, "sharpe"]
-            verdict = ("항상 보유(naive)보다 Sharpe 가 높습니다." if bs > naive_sharpe
-                       else "비용 차감 후 어떤 모델도 항상 보유(naive)를 이기지 못했습니다.")
-            msg.append(f"최고 모델 {best}: Sharpe {bs:.2f} (naive {naive_sharpe:.2f}) — {verdict}")
-        if bench:
-            msg.append(bench.group(0))
+        m = re.search(r"체결 가정: (.*)", text)
+        if m:
+            msg.append(f"체결 가정: {m.group(1)}")
+        if best == "selected" and ref_sharpe is not None:
+            s = bt.loc["selected"]
+            msg.append(f"val 로 고른 전략: CAGR {s['cagr']:+.2%}, Sharpe {s['sharpe']:.2f} "
+                       f"(동일가중 보유 Sharpe {ref_sharpe:.2f})")
+        if promo is not None:
+            n_fail = int((promo["result"] == "미통과").sum())
+            msg.append("승격 기준 모두 통과 — 다음 단계는 paper trading" if n_fail == 0
+                       else f"승격 기준 미통과 {n_fail}개 — 실거래 후보가 아닙니다 ([승격 기준] 탭)")
+        for w in re.findall(r"경고: (.*)", text):
+            msg.append(f"경고: {w}")
         self.summary.setText("\n".join(msg))
         self.summary.setStyleSheet(f"color:{C_TEXT}; padding:4px;")
         self._draw_chart(bt.index.tolist(), best)
+
+    def _load_promotion(self, bt):
+        for t in (self.promo_table, self.sel_table, self.year_table, self.regime_table):
+            t.setRowCount(0)
+        promo = None
+        pf = self._path("promotion.csv")
+        if pf.is_file():
+            promo = pd.read_csv(pf)
+            self.promo_table.setRowCount(len(promo))
+            colors = {"통과": C_GREEN, "미통과": C_RED, "확인 필요": C_YELLOW}
+            for i, r in promo.iterrows():
+                self.promo_table.setItem(i, 0, _num_item(r["result"], Qt.AlignCenter,
+                                                         color=colors.get(r["result"]), bold=True))
+                for j, c in enumerate(["criterion", "value", "rule"], 1):
+                    self.promo_table.setItem(i, j, _num_item(str(r[c]), Qt.AlignLeft | Qt.AlignVCenter))
+        sf = self._path("selection.csv")
+        if sf.is_file():
+            sel = pd.read_csv(sf)
+            self.sel_table.setRowCount(len(sel))
+            for i, r in sel.iterrows():
+                self.sel_table.setItem(i, 0, _num_item(str(r["test_year"]), Qt.AlignCenter))
+                self.sel_table.setItem(i, 1, _num_item(r["selected"], Qt.AlignCenter))
+                self.sel_table.setItem(i, 2, _num_item(f"{r['val_sharpe']:.2f}"))
+        yf = self._path("yearly_returns.csv")
+        if yf.is_file():
+            y = pd.read_csv(yf, index_col=0)
+            keep = [n for n in ("selected", "equal_weight", "market", "cash") if n in y.index]
+            y = y.loc[keep]
+            t = self.year_table
+            t.setColumnCount(1 + len(y.columns))
+            t.setHorizontalHeaderLabels(["전략"] + [str(c) for c in y.columns])
+            t.setRowCount(len(y))
+            for i, (name, r) in enumerate(y.iterrows()):
+                t.setItem(i, 0, _num_item(ROW_LABELS.get(name, name), Qt.AlignCenter))
+                for j, v in enumerate(r, 1):
+                    t.setItem(i, j, _num_item("-" if pd.isna(v) else f"{v:+.1%}",
+                                              color=None if pd.isna(v) else (C_RED if v > 0 else C_ACCENT)))
+        rf = self._path("regimes.csv")
+        if rf.is_file():
+            g = pd.read_csv(rf).pivot(index="strategy", columns="regime", values="ann_return")
+            t = self.regime_table
+            t.setRowCount(len(g))
+            for i, (name, r) in enumerate(g.iterrows()):
+                t.setItem(i, 0, _num_item(ROW_LABELS.get(name, name), Qt.AlignCenter))
+                for j, reg in enumerate(["상승장", "횡보장", "하락장"], 1):
+                    v = r.get(reg, float("nan"))
+                    t.setItem(i, j, _num_item("-" if pd.isna(v) else f"{v:+.1%}",
+                                              color=None if pd.isna(v) else (C_RED if v > 0 else C_ACCENT)))
+        return promo
 
     def _load_stocks(self):
         pp = self._path("predictions.csv")
@@ -1097,15 +1257,20 @@ class ResultsTab(QWidget):
         self.fig.clear()
         ax = self.fig.add_subplot(111, facecolor=C_PANEL2)
         for name in models:
+            if name == "cash":
+                continue
             p = self._path(f"backtest_daily_{name}.csv")
             if not p.is_file():
                 continue
             d = pd.read_csv(p, index_col=0, parse_dates=True)
             eq = (1 + d["net"].fillna(0)).cumprod()
-            style = dict(lw=2.2) if name == best else dict(lw=1.0, alpha=0.75)
-            if name == "naive":
-                style = dict(lw=1.4, ls="--", color=C_DIM)
-            ax.plot(eq.index, eq.values, label=name, **style)
+            style = dict(lw=2.4, color=C_YELLOW, zorder=5) if name == best \
+                else dict(lw=0.9, alpha=0.6)
+            if name == "equal_weight":
+                style = dict(lw=1.5, ls="--", color=C_DIM)
+            elif name == "market":
+                style = dict(lw=1.2, ls=":", color=C_DIM)
+            ax.plot(eq.index, eq.values, label=ROW_LABELS.get(name, name), **style)
         ax.axhline(1.0, color=C_BORDER, lw=0.8)
         ax.set_title("비용 차감 누적수익 (test 구간 연결, 시작=1)", color=C_TEXT)
         ax.tick_params(colors=C_DIM)
@@ -1188,6 +1353,14 @@ class PredictionWindow(QMainWindow):
             "sizing": (a.sizing.currentData,
                        lambda v: a.sizing.setCurrentIndex(max(0, a.sizing.findData(v)))),
             "max_weight": (a.max_weight.value, a.max_weight.setValue),
+            "universe_csv": (a.universe_csv.text, a.universe_csv.setText),
+            "susp_csv": (a.susp_csv.text, a.susp_csv.setText),
+            "execution": (a.execution.currentData,
+                          lambda v: a.execution.setCurrentIndex(max(0, a.execution.findData(v)))),
+            "capital": (a.capital.value, a.capital.setValue),
+            "participation": (a.participation.value, a.participation.setValue),
+            "impact": (a.impact.value, a.impact.setValue),
+            "max_positions": (a.max_positions.value, a.max_positions.setValue),
             "out_dir": (a.out_dir.text, a.out_dir.setText),
         }
 

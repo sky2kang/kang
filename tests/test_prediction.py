@@ -17,7 +17,8 @@ from prediction.features import add_market_features, build_features
 from prediction.metrics import auc, rank_ic
 from prediction.pipeline import PipelineConfig, build_dataset, run
 from prediction.splits import walk_forward
-from prediction.targets import build_targets
+from prediction.metrics import deflated_sharpe, pbo_cscv
+from prediction.targets import build_execution, build_targets
 
 
 class TestNoLookahead(unittest.TestCase):
@@ -32,9 +33,17 @@ class TestNoLookahead(unittest.TestCase):
         a = full[keep].reset_index(drop=True)
         pd.testing.assert_frame_equal(a, part, check_exact=False, rtol=1e-10)
 
+    def test_open_execution_target_starts_next_day(self):
+        """기본(open): t일 신호의 수익은 t+1일 시가 → t+2일 시가. t일 가격은 쓰지 않는다."""
+        panel, _ = D.make_synthetic(n_days=30, codes=("A",), seed=2)
+        t = build_targets(panel)
+        o = panel["open"].to_numpy()
+        np.testing.assert_allclose(t["fwd_ret_1"].iloc[:-2], np.log(o[2:] / o[1:-1]))
+        self.assertTrue(t["fwd_ret_1"].iloc[-2:].isna().all())
+
     def test_targets_are_next_day(self):
         panel, _ = D.make_synthetic(n_days=50, codes=("A",), seed=2)
-        t = build_targets(panel, cost_threshold=0.001)
+        t = build_targets(panel, cost_threshold=0.001, execution="close")
         c = panel["close"].to_numpy()
         np.testing.assert_allclose(t["fwd_ret_1"].iloc[:-1], np.log(c[1:] / c[:-1]))
         self.assertTrue(np.isnan(t["fwd_ret_1"].iloc[-1]))
@@ -42,6 +51,74 @@ class TestNoLookahead(unittest.TestCase):
         lr = np.log(c[1:] / c[:-1])
         self.assertAlmostEqual(t["fwd_vol_5"].iloc[0], np.std(lr[0:5], ddof=1))
         self.assertTrue(t["fwd_vol_5"].iloc[-5:].isna().all())
+
+
+class TestExecution(unittest.TestCase):
+    def _panel(self):
+        dates = pd.bdate_range("2024-01-01", periods=5)
+        return pd.DataFrame({"date": dates, "code": "A",
+                             "open":  [100, 100, 130, 100, 70],
+                             "high":  [100, 130, 130, 100, 70],
+                             "low":   [100, 100, 100, 70, 70],
+                             "close": [100, 100, 100, 100, 100],
+                             "volume": [1, 1, 1, 1, 0]})
+
+    def test_limit_and_halt(self):
+        p = self._panel()
+        e = build_execution(p, "open")
+        # t=1 → t+1 시가 +30% 상한가: 못 산다 / t=2 → 시가 0%: 둘 다 가능
+        self.assertFalse(e["can_buy"].iloc[1])
+        self.assertTrue(e["can_sell"].iloc[1])
+        # t=3 → t+1 거래량 0 (정지): 둘 다 불가 / 마지막 행: 다음날 없음
+        self.assertFalse(e["can_buy"].iloc[3] or e["can_sell"].iloc[3])
+        self.assertFalse(e["can_buy"].iloc[4])
+        susp = D.load_suspensions(pd.DataFrame({"code": ["A"], "suspended_from": ["2024-01-04"],
+                                                "suspended_to": ["2024-01-04"]}))
+        e2 = build_execution(p, "open", halted=D.in_intervals(p, susp))
+        self.assertFalse(e2["can_sell"].iloc[2])      # 체결일 1/4 가 정지
+
+    def test_blocked_buy_keeps_cash(self):
+        pred = pd.DataFrame({"date": pd.bdate_range("2024-01-01", periods=2), "code": "A",
+                             "score": [1.0, 1.0], "fwd_ret_1": [0.1, 0.1], "vol_hat": 0.02,
+                             "can_buy": [False, True], "can_sell": [True, True]})
+        d = run_backtest(pred, BacktestConfig(threshold=0.5, sizing="equal", max_weight=1.0))["daily"]
+        self.assertEqual(d["exposure"].iloc[0], 0.0)
+        self.assertEqual(d["exposure"].iloc[1], 1.0)
+
+    def test_universe_excludes_outside_dates(self):
+        dates = pd.bdate_range("2024-01-01", periods=4)
+        panel = pd.DataFrame({"date": np.tile(dates, 2), "code": ["A"] * 4 + ["B"] * 4})
+        uni = D.load_universe(pd.DataFrame({"code": ["A", "B"], "listed_from": ["", "2024-01-03"],
+                                            "listed_to": ["2024-01-02", ""]}))
+        m = D.in_intervals(panel, uni)
+        np.testing.assert_array_equal(m, [1, 1, 0, 0, 0, 0, 1, 1])
+
+    def test_participation_cap_and_impact(self):
+        pred = pd.DataFrame({"date": pd.bdate_range("2024-01-01", periods=1), "code": "A",
+                             "score": [1.0], "fwd_ret_1": [0.0], "vol_hat": 0.02, "adv": [1e8]})
+        cfg = BacktestConfig(threshold=0.5, sizing="equal", max_weight=1.0, capital=1e8,
+                             max_participation=0.1, cost=CostModel(0, 0, 0, impact_coef=0.5))
+        d = run_backtest(pred, cfg)["daily"]
+        self.assertAlmostEqual(d["exposure"].iloc[0], 0.1)          # ADV 의 10% 까지만
+        self.assertAlmostEqual(d["cost"].iloc[0], 0.1 * 0.5 * 0.02 * np.sqrt(0.1))
+
+
+class TestOverfitting(unittest.TestCase):
+    def test_pbo_noise_vs_edge(self):
+        rng = np.random.default_rng(0)
+        noise = np.mean([pbo_cscv(pd.DataFrame(np.random.default_rng(s).normal(0, 0.01, (600, 6))))
+                         for s in range(10)])
+        self.assertGreater(noise, 0.3)
+        x = rng.normal(0, 0.01, (600, 6))
+        x[:, 0] += 0.002
+        self.assertLess(pbo_cscv(pd.DataFrame(x)), 0.2)
+
+    def test_dsr_penalises_more_trials(self):
+        r = pd.Series(np.random.default_rng(1).normal(0.0008, 0.01, 750))
+        trials = np.random.default_rng(2).normal(0, 0.03, 50)
+        few = deflated_sharpe(r, trials[:3], 3)["dsr"]
+        many = deflated_sharpe(r, trials, 50)["dsr"]
+        self.assertGreater(few, many)
 
 
 class TestWalkForward(unittest.TestCase):
@@ -187,6 +264,11 @@ class TestPipelineSmoke(unittest.TestCase):
         self.assertIn("logit", rep.backtest.index)
         self.assertGreater(rep.fold_metrics.query("model == 'logit'")["auc"].mean(), 0.55)
         self.assertIn("상승확률", rep.text())
+        # 선택은 val 로만: selection 의 모델로 만든 selected 행이 있고, 승격 기준표가 있다
+        self.assertIn("selected", rep.backtest.index)
+        self.assertEqual(len(rep.selection), 2)
+        self.assertIn("equal_weight", rep.backtest.index)
+        self.assertIn("Deflated Sharpe", set(rep.promotion["criterion"]))
         # OOS 예측 행은 test 연도에만 존재
         years = rep.predictions["date"].dt.year.unique()
         self.assertEqual(sorted(years), [2022, 2023])
